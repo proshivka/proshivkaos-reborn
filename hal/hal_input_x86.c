@@ -14,6 +14,8 @@
 #include "mouse.h"
 
 int keyboard_poll(void);   /* arch/x86/keyboard.c */
+__attribute__((weak)) int usb_hid_kbd_poll(void) { return -1; }
+__attribute__((weak)) int usb_hid_mouse_poll(mouse_event_t *ev) { (void)ev; return 0; }
 
 #define QUEUE_SIZE 32
 
@@ -63,11 +65,13 @@ void hal_input_pointer_pos(int *x, int *y) {
 /* Опрашивает железо и складывает всё, что нашлось, в очередь. */
 static void pump_hardware(void) {
     int c = keyboard_poll();
+    if (c == -1)
+        c = usb_hid_kbd_poll();
     if (c != -1)
         push(HAL_EV_KEY, g_x, g_y, g_pressed, c);
 
     mouse_event_t mev;
-    while (mouse_poll(&mev)) {
+    while (mouse_poll(&mev) || usb_hid_mouse_poll(&mev)) {
         int moved = (mev.dx != 0 || mev.dy != 0);
 
         g_x += mev.dx;

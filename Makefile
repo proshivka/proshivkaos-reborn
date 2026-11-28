@@ -66,6 +66,41 @@ ifeq ($(ARCH),x86)
   ASFLAGS      := -f elf32
   QEMU         := qemu-system-i386
 
+else ifeq ($(ARCH),x86_64)
+
+  ifeq ($(origin CC),default)
+    ifneq (, $(shell which x86_64-elf-gcc 2>/dev/null))
+      CC := x86_64-elf-gcc
+    else ifneq (, $(shell which x86_64-none-elf-gcc 2>/dev/null))
+      CC := x86_64-none-elf-gcc
+    else ifneq (, $(shell which x86_64-linux-gnu-gcc 2>/dev/null))
+      CC := x86_64-linux-gnu-gcc
+    else ifneq (, $(shell which clang 2>/dev/null))
+      CC := clang
+      ARCH_CC_TARGET := --target=x86_64-elf
+    else
+      $(error Не найден кросс-компилятор под x86_64 (x86_64-elf-gcc или clang))
+    endif
+  endif
+  ifeq ($(origin LD),default)
+    ifneq (, $(shell which x86_64-elf-ld 2>/dev/null))
+      LD := x86_64-elf-ld
+    else ifneq (, $(shell which x86_64-none-elf-ld 2>/dev/null))
+      LD := x86_64-none-elf-ld
+    else ifneq (, $(shell which x86_64-linux-gnu-ld 2>/dev/null))
+      LD := x86_64-linux-gnu-ld
+    else ifneq (, $(shell which ld.lld 2>/dev/null))
+      LD := ld.lld
+    else
+      LD := x86_64-elf-ld
+    endif
+  endif
+
+  ARCH_CFLAGS   := $(ARCH_CC_TARGET) -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -fno-common
+  LINKER_SCRIPT := arch/x86_64/linker.ld
+  LDFLAGS       := -T $(LINKER_SCRIPT) -nostdlib -z max-page-size=0x1000
+  QEMU          := qemu-system-x86_64
+
 else ifeq ($(ARCH),arm64)
 
   # Порядок предпочтения: bare-metal тулчейны (elf/none-elf) идут первыми —
@@ -132,7 +167,7 @@ else ifeq ($(ARCH),arm64)
   BOOTIMG_CMDLINE   ?=
 
 else
-  $(error Неизвестная ARCH=$(ARCH). Допустимо: x86, arm64)
+  $(error Неизвестная ARCH=$(ARCH). Допустимо: x86, x86_64, arm64)
 endif
 
 # Разрешение экрана тач-сборки — ОБЩЕЕ для обеих архитектур. 480x960 —
@@ -185,10 +220,15 @@ OBJDIR := $(BUILD)/obj
 # миллисекундах его использует, и без libgcc линковка падает.
 LIBGCC := $(shell $(CC) $(ARCH_CFLAGS) -print-libgcc-file-name 2>/dev/null)
 
+ARCH_INC := -Iarch/$(ARCH)
+ifeq ($(ARCH),x86_64)
+  ARCH_INC += -Iarch/x86 -Iboot/limine
+endif
+
 CFLAGS := -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
           -fno-builtin -Wall -Wextra -O2 $(ARCH_CFLAGS) \
           -DPROSHIVKA_SCREEN_W=$(SCREEN_W) -DPROSHIVKA_SCREEN_H=$(SCREEN_H) \
-          -Ihal -Ifs -Ishell -Iapps -Inet -Inet/ssh -Igui -Igui/touch -Iarch/$(ARCH) \
+          -Ihal -Ifs -Ishell -Iapps -Inet -Inet/ssh -Igui -Igui/touch $(ARCH_INC) \
           $(EXTRA_CFLAGS)
 
 # ============================================================================
@@ -251,6 +291,35 @@ ifeq ($(ARCH),x86)
       arch/x86/keyboard.c arch/x86/mouse.c hal/hal_input_x86.c
 
   BOOT_ASM := boot/boot.asm
+
+else ifeq ($(ARCH),x86_64)
+
+  ARCH_BASE_SOURCES := \
+      arch/x86_64/cpu.c \
+      arch/x86_64/serial.c \
+      arch/x86_64/xhci.c \
+      arch/x86_64/usb_hid.c \
+      arch/x86/rtc.c \
+      arch/x86/pit.c \
+      arch/x86/ata_pio.c \
+      arch/x86/pci.c \
+      hal/hal_time_x86.c
+
+  TEXT_SOURCES := $(CORE_SOURCES) $(ARCH_BASE_SOURCES) \
+      kernel/kernel.c kernel/panic.c \
+      hal/hal_console_x86_64.c \
+      arch/x86/font8x16_data.c arch/x86/keyboard.c \
+      arch/x86/net_rtl8139.c arch/x86/entropy.c \
+      net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
+      net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
+      shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c
+  TEXT_ASM :=
+
+  ARCH_GFX_SOURCES := arch/x86_64/hal_gfx_x86_64.c
+  ARCH_INPUT_SOURCES := arch/x86/keyboard.c arch/x86/mouse.c hal/hal_input_x86.c
+
+  BOOT_ASM :=
+  BOOT_S   := arch/x86_64/boot.S
 
 else
 
@@ -339,7 +408,7 @@ GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
 # Сеть в окне терминала (только x86): драйвер карты, стек и сетевые команды.
 # terminal_app.c общий с тач-сборкой, поэтому сеть подключается не в нём, а
 # через gui/terminal_net.c — в тач-сборке этого файла нет, и ничего не меняется.
-ifeq ($(ARCH),x86)
+ifneq ($(filter x86 x86_64,$(ARCH)),)
   GUI_SOURCES += arch/x86/net_rtl8139.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c net/netcmd.c \
       net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c arch/x86/entropy.c \
@@ -461,7 +530,7 @@ BOOT_IMG_RAW:= $(BUILD)/proshivkaos_boot_uncompressed.img
 BOOT_IMG_SWAP:= $(BUILD)/proshivkaos_boot_swap.img
 ISO         := $(BUILD)/proshivkaos.iso
 
-.PHONY: all text gui touch clean run gui-run touch-run iso image bootimg help mido disk disk-reset test-fs
+.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso iso-run image bootimg help mido disk disk-reset test-fs
 
 all: text
 
@@ -518,9 +587,8 @@ $(KERNEL_ELF): $(TEXT_OBJ) $(LINKER_SCRIPT)
 
 gui: $(GUI_ELF)
 $(GUI_ELF): $(GUI_OBJ) $(LINKER_SCRIPT)
-ifneq ($(ARCH),x86)
-	$(error Профиль gui существует только для ARCH=x86 — он завязан на VGA/VBE. \
-	        Для ARM64 используйте профиль touch)
+ifeq ($(filter x86 x86_64,$(ARCH)),)
+	$(error Профиль gui существует только для ARCH=x86 и ARCH=x86_64 — для ARM64 используйте профиль touch)
 endif
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(GUI_OBJ) $(LIBGCC)
@@ -736,6 +804,90 @@ iso: $(KERNEL_ELF)
 run-iso: iso
 	$(QEMU) -cdrom $(ISO)
 
+else ifeq ($(ARCH),x86_64)
+
+DISK_ARGS = $(if $(DISK),-drive file=$(DISK)$(comma)format=raw$(comma)if=ide)
+NET ?= -netdev user,id=n0 -device rtl8139,netdev=n0
+USB_ARGS ?= -device qemu-xhci -device usb-kbd -device usb-mouse
+
+LIMINE_EFI := third_party/limine/BOOTX64.EFI
+$(LIMINE_EFI):
+	@mkdir -p $(dir $@)
+	curl -fsSL https://raw.githubusercontent.com/limine-bootloader/limine/v8.x-binary/BOOTX64.EFI -o $@
+
+OVMF_CODE ?= $(firstword $(wildcard \
+    $(HOME)/.nix-profile/share/qemu/edk2-x86_64-code.fd \
+    /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+    /usr/local/share/qemu/edk2-x86_64-code.fd \
+    /usr/share/OVMF/OVMF_CODE.fd \
+    /usr/share/edk2/x64/OVMF_CODE.4m.fd))
+
+define uefi_check_ovmf
+	@test -n "$(OVMF_CODE)" && test -r "$(OVMF_CODE)" || { echo "Не найден OVMF (edk2-x86_64-code.fd / OVMF_CODE.fd). Задайте OVMF_CODE=..."; exit 1; }
+endef
+
+# OVMF нужен только для запуска QEMU, сборка ESP/ISO от него не зависит.
+run gui-run touch-run iso-run: uefi-check-ovmf
+.PHONY: uefi-check-ovmf
+uefi-check-ovmf:
+	$(uefi_check_ovmf)
+
+define uefi_prepare_esp
+	rm -rf $(BUILD)/esp
+	mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/boot/limine
+	cp $(LIMINE_EFI) $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
+	cp boot/limine/limine.conf $(BUILD)/esp/boot/limine/limine.conf
+	cp $(1) $(BUILD)/esp/boot/kernel.elf
+endef
+
+run: $(KERNEL_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
+	$(call uefi_prepare_esp,$(KERNEL_ELF))
+	$(QEMU) -machine q35 -m 512 \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive format=raw,file=fat:rw:$(BUILD)/esp \
+	    $(DISK_ARGS) $(NET) $(USB_ARGS) -serial mon:stdio
+
+gui-run: $(GUI_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
+	$(call uefi_prepare_esp,$(GUI_ELF))
+	$(QEMU) -machine q35 -m 512 \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive format=raw,file=fat:rw:$(BUILD)/esp \
+	    $(DISK_ARGS) $(NET) $(USB_ARGS) -serial mon:stdio
+
+touch-run: $(TOUCH_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
+	$(call uefi_prepare_esp,$(TOUCH_ELF))
+	$(QEMU) -machine q35 -m 512 \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive format=raw,file=fat:rw:$(BUILD)/esp \
+	    $(DISK_ARGS) $(USB_ARGS) -display sdl -serial mon:stdio
+
+# Загрузочный ISO для реального железа (UEFI). Годится и для CD, и для dd на
+# флешку: внутри — ISO9660 + El Torito (EFI), который грузит Limine и
+# передаёт управление ядру. Внешних утилит не требует (см. tools/mkiso.py).
+#   make ARCH=x86_64 iso         — текстовый shell
+#   make ARCH=x86_64 gui-iso     — оконный интерфейс
+#   make ARCH=x86_64 touch-iso   — тач-интерфейс
+iso: $(KERNEL_ELF) $(LIMINE_EFI)
+	$(call uefi_prepare_esp,$(KERNEL_ELF))
+	python3 tools/mkiso.py $(BUILD)/esp $(ISO)
+	@echo "готово: $(ISO)"
+
+gui-iso: $(GUI_ELF) $(LIMINE_EFI)
+	$(call uefi_prepare_esp,$(GUI_ELF))
+	python3 tools/mkiso.py $(BUILD)/esp $(BUILD)/proshivkaos_gui.iso
+	@echo "готово: $(BUILD)/proshivkaos_gui.iso"
+
+touch-iso: $(TOUCH_ELF) $(LIMINE_EFI)
+	$(call uefi_prepare_esp,$(TOUCH_ELF))
+	python3 tools/mkiso.py $(BUILD)/esp $(BUILD)/proshivkaos_touch.iso
+	@echo "готово: $(BUILD)/proshivkaos_touch.iso"
+
+# Проверка ISO в QEMU с UEFI (OVMF) без записи на носитель.
+iso-run: iso
+	$(QEMU) -machine q35 -m 512 \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -cdrom $(ISO) $(USB_ARGS) -serial mon:stdio
+
 else
 
 # Параметры диска (DISK, DISK_ARGS) — см. общий блок выше, в разделе "Запуск в QEMU".
@@ -787,10 +939,10 @@ clean:
 help:
 	@echo "proshivkaOS NEXT — цели сборки"
 	@echo ""
-	@echo "  make [ARCH=x86|arm64] text     текстовый shell"
-	@echo "  make gui                       оконный интерфейс (только x86)"
-	@echo "  make [ARCH=...] touch          тач-интерфейс"
-	@echo "  make [ARCH=...] run            запустить текстовый профиль в QEMU"
+	@echo "  make [ARCH=x86|x86_64|arm64] text   текстовый shell"
+	@echo "  make [ARCH=x86|x86_64] gui          оконный интерфейс"
+	@echo "  make [ARCH=...] touch               тач-интерфейс"
+	@echo "  make [ARCH=...] run                 запустить текстовый профиль в QEMU"
 	@echo "  make [ARCH=...] touch-run      запустить тач-интерфейс в QEMU"
 	@echo "  make ARCH=arm64 image          сырой ARM64 Image для загрузчика"
 	@echo "  make ARCH=arm64 bootimg        Android boot.img для fastboot"

@@ -5,6 +5,7 @@
  * между окнами (а внутри терминала выполняет автодополнение).
  */
 #include "hal_gfx.h"
+#include "gfxfb.h"
 #include "window.h"
 #include "wallpaper.h"
 #include "cursor.h"
@@ -19,6 +20,8 @@
 
 int keyboard_poll(void);          /* arch/x86/keyboard.c */
 int keyboard_get_layout(void);    /* arch/x86/keyboard.c */
+__attribute__((weak)) int usb_hid_kbd_poll(void) { return -1; }
+__attribute__((weak)) int usb_hid_mouse_poll(mouse_event_t *ev) { (void)ev; return 0; }
 
 #define WIN_TERMINAL 0
 #define WIN_FILES    1
@@ -176,6 +179,60 @@ static void draw_window_by_id(int id, int dark) {
     }
 }
 
+#define CURSOR_SAVE_MAX_W 36
+#define CURSOR_SAVE_MAX_H 48
+
+static uint32_t cursor_save_buf[CURSOR_SAVE_MAX_W * CURSOR_SAVE_MAX_H];
+static int cursor_saved = 0;
+static int cursor_save_x0 = 0, cursor_save_y0 = 0;
+static int cursor_save_w = 0, cursor_save_h = 0;
+
+static void save_cursor_bg(int mx, int my, int scale) {
+    if (scale < 1) scale = 1;
+    int x0 = mx - scale;
+    int y0 = my - scale;
+    int x1 = mx + 10 * scale;
+    int y1 = my + 14 * scale;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > screen_w) x1 = screen_w;
+    if (y1 > screen_h) y1 = screen_h;
+
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 0 || h <= 0 || w > CURSOR_SAVE_MAX_W || h > CURSOR_SAVE_MAX_H) {
+        cursor_saved = 0;
+        return;
+    }
+
+    const uint32_t *back = gfxfb_backbuffer32();
+    for (int y = 0; y < h; y++) {
+        const uint32_t *src = &back[(long)(y0 + y) * screen_w + x0];
+        uint32_t *dst = &cursor_save_buf[y * w];
+        for (int x = 0; x < w; x++)
+            dst[x] = src[x];
+    }
+    cursor_save_x0 = x0;
+    cursor_save_y0 = y0;
+    cursor_save_w = w;
+    cursor_save_h = h;
+    cursor_saved = 1;
+}
+
+static void restore_cursor_bg(void) {
+    if (!cursor_saved) return;
+    uint32_t *back = gfxfb_backbuffer32();
+    for (int y = 0; y < cursor_save_h; y++) {
+        const uint32_t *src = &cursor_save_buf[y * cursor_save_w];
+        uint32_t *dst = &back[(long)(cursor_save_y0 + y) * screen_w + cursor_save_x0];
+        for (int x = 0; x < cursor_save_w; x++)
+            dst[x] = src[x];
+    }
+    gfxfb_mark_dirty(cursor_save_x0, cursor_save_y0, cursor_save_w, cursor_save_h);
+    cursor_saved = 0;
+}
+
 static void render_frame(void) {
     int dark = is_dark_theme();
     gui_set_cursor_pos(mouse_x, mouse_y);
@@ -212,6 +269,7 @@ static void render_frame(void) {
     if (calendar_open)
         gui_draw_calendar(screen_w, screen_h, cal_year, cal_month, y, mo, d, dark);
 
+    save_cursor_bg(mouse_x, mouse_y, ui_scale);
     gui_draw_cursor_scaled(mouse_x, mouse_y, ui_scale);
 
     hal_gfx_present();
@@ -318,6 +376,8 @@ static void gui_step(void) {
     int handled_something = 0;
 
     int c = keyboard_poll();
+    if (c == -1)
+        c = usb_hid_kbd_poll();
     {
         int cur_layout = keyboard_get_layout();
         if (cur_layout != last_layout) {
@@ -349,6 +409,7 @@ static void gui_step(void) {
             if (r == SETTINGS_RES_320x200) apply_resolution(320, 200);
             else if (r == SETTINGS_RES_640x480) apply_resolution(640, 480);
             else if (r == SETTINGS_RES_800x600) apply_resolution(800, 600);
+            else if (r == SETTINGS_RES_1920x1080) apply_resolution(1920, 1080);
             else if (r == SETTINGS_WALLPAPER) desktop_wallpaper = 1;
             else if (r == SETTINGS_COLOR_CHANGED) desktop_wallpaper = 0;
             else if (r == SETTINGS_THEME_LIGHT)      { theme = GUI_THEME_XP_LIGHT;    apply_theme(); }
@@ -361,29 +422,37 @@ static void gui_step(void) {
         }
     }
 
+    int cursor_moved = 0;
+    int mouse_mul = (screen_w >= 1280) ? 2 : 1;
     mouse_event_t mev;
-    if (mouse_poll(&mev)) {
-        handled_something = 1;
+    while (mouse_poll(&mev) || usb_hid_mouse_poll(&mev)) {
+        int dx = mev.dx * mouse_mul;
+        int dy = mev.dy * mouse_mul;
 
-        mouse_x += mev.dx;
-        mouse_y += mev.dy;
+        int old_x = mouse_x, old_y = mouse_y;
+        mouse_x += dx;
+        mouse_y += dy;
         if (mouse_x < 0) mouse_x = 0;
         if (mouse_y < 0) mouse_y = 0;
         if (mouse_x >= screen_w) mouse_x = screen_w - 1;
         if (mouse_y >= screen_h) mouse_y = screen_h - 1;
 
+        if (mouse_x != old_x || mouse_y != old_y)
+            cursor_moved = 1;
+
         if (mev.left) {
+            handled_something = 1;
             if (dragging) {
-                drag_target->x += mev.dx;
-                drag_target->y += mev.dy;
+                drag_target->x += dx;
+                drag_target->y += dy;
             } else if (resizing) {
                 int min_w = MIN_WIN_W * ui_scale;
                 int min_h = MIN_WIN_H * ui_scale;
                 if (min_w > screen_w) min_w = screen_w;
                 if (min_h > screen_h - gui_taskbar_height(screen_h, theme))
                     min_h = screen_h - gui_taskbar_height(screen_h, theme);
-                resize_target->w += mev.dx;
-                resize_target->h += mev.dy;
+                resize_target->w += dx;
+                resize_target->h += dy;
                 if (resize_target->w < min_w) resize_target->w = min_w;
                 if (resize_target->h < min_h) resize_target->h = min_h;
             } else if (start_menu_open) {
@@ -455,6 +524,8 @@ static void gui_step(void) {
                 }
             }
         } else {
+            if (dragging || resizing)
+                handled_something = 1;
             dragging = 0;
             resizing = 0;
             drag_target = 0;
@@ -465,6 +536,15 @@ static void gui_step(void) {
     if (handled_something || need_render) {
         need_render = 0;
         render_frame();
+    } else if (cursor_moved) {
+        gui_set_cursor_pos(mouse_x, mouse_y);
+        if (cursor_saved)
+            restore_cursor_bg();
+        save_cursor_bg(mouse_x, mouse_y, ui_scale);
+        gui_draw_cursor_scaled(mouse_x, mouse_y, ui_scale);
+        if (cursor_saved)
+            gfxfb_mark_dirty(cursor_save_x0, cursor_save_y0, cursor_save_w, cursor_save_h);
+        hal_gfx_present();
     }
 }
 

@@ -18,6 +18,7 @@ typedef struct {
 #define SETTINGS_RES_320x200   2
 #define SETTINGS_RES_640x480   3
 #define SETTINGS_RES_800x600   4
+#define SETTINGS_RES_1920x1080 13
 #define SETTINGS_WALLPAPER     5
 #define SETTINGS_THEME_LIGHT      6
 #define SETTINGS_THEME_DARK       7

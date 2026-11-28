@@ -231,6 +231,9 @@ size_t line_read(char *buf, size_t max, void (*prompt)(void),
                целиком; остаток его байтов (skip) принимаем или отбрасываем
                вместе с ним. */
             unsigned char b = (unsigned char)c;
+            /* 0xC0, 0xC1 и 0xF5..0xFF в корректном UTF-8 не встречаются — это
+               шум (например, от отсутствующего COM-порта). В строку не берём. */
+            if (b == 0xC0 || b == 0xC1 || b >= 0xF5) { skip = 0; continue; }
             if ((b & 0xC0) == 0x80) {
                 if (skip == 0) continue;               /* лишний продолжающий байт */
                 if (skip > 0 && keep) add_char(buf, &len, max, (char)b);
