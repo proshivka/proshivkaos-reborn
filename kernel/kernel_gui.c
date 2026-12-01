@@ -4,8 +4,9 @@
  */
 #include "hal.h"
 
-void ramfs_init(void);   /* fs/ramfs.c */
-void gui_main(void);     /* gui/wm.c — не возвращается */
+void ramfs_init(void);          /* fs/ramfs.c */
+void app_backend_gfx_init(void); /* apps/app_runtime_gfx.c */
+void gui_main(void);            /* gui/wm.c — не возвращается */
 
 void kmain(uint32_t multiboot_magic, void *multiboot_info) {
     (void)multiboot_magic;
@@ -13,6 +14,7 @@ void kmain(uint32_t multiboot_magic, void *multiboot_info) {
     hal_arch_init(multiboot_info);
     hal_mem_init();
     ramfs_init();
+    app_backend_gfx_init();
 
     gui_main();
 

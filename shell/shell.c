@@ -18,6 +18,9 @@
 #include "tcp.h"
 #include "lineedit.h"
 #include "shell_netcmd.h"
+#include "app_registry.h"
+#include "poscc.h"
+#include "pkg.h"
 
 #define CMD_BUF_SIZE   128
 #define CMD_MAX_ARGS   16
@@ -655,6 +658,179 @@ static void cmd_edit(int argc, char *argv[]) {
     editor_run(path);
 }
 
+static void cmd_apps(void) {
+    size_t n = app_count();
+    if (n == 0) {
+        hal_console_write("нет зарегистрированных программ\n");
+        return;
+    }
+    hal_console_write("Программы:\n");
+    for (size_t i = 0; i < n; i++) {
+        const pos_app_desc_t *a = app_get(i);
+        hal_console_write("  ");
+        hal_console_write(a->name);
+        if (a->desc && a->desc[0]) {
+            hal_console_write(" - ");
+            hal_console_write(a->desc);
+        }
+        hal_console_putc('\n');
+    }
+}
+
+static void make_pbin_path(const char *src_path, char *out, size_t max) {
+    size_t len = 0;
+    while (src_path[len] && len < max - 6) { out[len] = src_path[len]; len++; }
+    out[len] = '\0';
+    if (len >= 2 && out[len - 2] == '.' && out[len - 1] == 'c') len -= 2;
+    const char *ext = ".pbin";
+    for (size_t i = 0; ext[i] && len < max - 1; i++) out[len++] = ext[i];
+    out[len] = '\0';
+}
+
+static void cmd_cc(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: cc <file.c> [-o out.pbin] | cc -r <file.c> [args...]\n");
+        return;
+    }
+    if (str_eq(argv[1], "-r")) {
+        if (argc < 3) {
+            hal_console_write("использование: cc -r <file.c> [args...]\n");
+            return;
+        }
+        char src_path[RAMFS_MAX_PATH_LEN];
+        path_resolve(argv[2], src_path, sizeof(src_path));
+        poscc_compile_and_run(src_path, argc - 2, &argv[2]);
+        return;
+    }
+    char src_path[RAMFS_MAX_PATH_LEN];
+    char out_path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], src_path, sizeof(src_path));
+    if (argc >= 4 && str_eq(argv[2], "-o")) {
+        path_resolve(argv[3], out_path, sizeof(out_path));
+    } else {
+        make_pbin_path(src_path, out_path, sizeof(out_path));
+    }
+    if (poscc_compile_file(src_path, out_path) == 0) {
+        hal_console_write("собрано: ");
+        hal_console_write(out_path);
+        hal_console_putc('\n');
+    }
+}
+
+static int resolve_bin_pbin(const char *name, char *out, size_t max) {
+    if (!name || !name[0]) return 0;
+    size_t n = 0;
+    const char *pfx = "/bin/";
+    for (size_t i = 0; pfx[i] && n < max - 1; i++) out[n++] = pfx[i];
+    for (size_t i = 0; name[i] && n < max - 6; i++) out[n++] = name[i];
+    const char *ext = ".pbin";
+    for (size_t i = 0; ext[i] && n < max - 1; i++) out[n++] = ext[i];
+    out[n] = '\0';
+    return poscc_is_pbin(out);
+}
+
+static void cmd_rm(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: rm <файл|пустой_каталог>\n");
+        return;
+    }
+    char path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], path, sizeof(path));
+    int rc = ramfs_rm(path);
+    if (rc == -2) hal_console_write("rm: каталог не пуст\n");
+    else if (rc != 0) hal_console_write("rm: не удалось удалить\n");
+}
+
+static void cmd_mv(int argc, char *argv[]) {
+    if (argc < 3) {
+        hal_console_write("использование: mv <откуда> <куда>\n");
+        return;
+    }
+    char src[RAMFS_MAX_PATH_LEN], dst[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], src, sizeof(src));
+    path_resolve(argv[2], dst, sizeof(dst));
+    if (ramfs_rename(src, dst) != 0) {
+        hal_console_write("mv: не удалось переместить\n");
+    }
+}
+
+static int rx_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static void cmd_rx(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: rx <путь>\n");
+        return;
+    }
+    char path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], path, sizeof(path));
+
+    static uint8_t rx_buf[16384];
+    size_t rx_len = 0;
+    int hi = -1;
+
+    hal_console_write("READY\n");
+    for (;;) {
+        char c = hal_console_getc_blocking();
+        if (c == '.') break;
+        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        int v = rx_hex_val(c);
+        if (v < 0) continue;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            if (rx_len < sizeof(rx_buf)) rx_buf[rx_len++] = (uint8_t)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+
+    ramfs_touch(path);
+    if (ramfs_write(path, (const char *)rx_buf, rx_len) == 0) {
+        hal_console_write("OK ");
+        put_dec((unsigned)rx_len);
+        hal_console_putc('\n');
+    } else {
+        hal_console_write("ERR write\n");
+    }
+}
+
+static void cmd_pkg(int argc, char *argv[]) {
+    if (argc >= 3 && str_eq(argv[1], "install")) {
+        char path[RAMFS_MAX_PATH_LEN];
+        path_resolve(argv[2], path, sizeof(path));
+        if (ramfs_lookup(path)) {
+            char *new_argv[4] = { argv[0], argv[1], path, 0 };
+            pkg_cmd(3, new_argv);
+            return;
+        }
+    }
+    pkg_cmd(argc, argv);
+}
+
+static void cmd_run(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: run <программа|файл.pbin> [аргументы...]\n");
+        return;
+    }
+    if (app_find(argv[1])) {
+        app_run(argv[1], argc - 1, &argv[1]);
+        return;
+    }
+    char path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], path, sizeof(path));
+    if (poscc_is_pbin(path) || resolve_bin_pbin(argv[1], path, sizeof(path))) {
+        poscc_exec_file(path, argc - 1, &argv[1]);
+        return;
+    }
+    hal_console_write("программа не найдена: ");
+    hal_console_write(argv[1]);
+    hal_console_putc('\n');
+}
+
 static void cmd_help(void) {
     hal_console_write(
         "Доступные команды:\n"
@@ -664,6 +840,8 @@ static void cmd_help(void) {
         "  mkdir <каталог>      - создать каталог\n"
         "  cat <файл>           - вывести содержимое файла\n"
         "  touch <файл>         - создать пустой файл\n"
+        "  rm <путь>            - удалить файл или пустой каталог\n"
+        "  mv <откуда> <куда>   - переименовать/переместить\n"
         "  clear                - очистить вывод консоли\n"
         "  echo                 - выводит текст\n"
         "  edit <файл>          - полноэкранный редактор\n"
@@ -671,6 +849,11 @@ static void cmd_help(void) {
         "  neofetch             - информация об устройстве\n"
         "  df                   - свободное место на диске\n"
         "  fsinfo               - состояние диска (сохранение файлов)\n"
+        "  apps                 - список встроенных/сторонних программ\n"
+        "  cc <f.c> [-o out]    - компилятор C (или cc -r <f.c>)\n"
+        "  pkg <cmd>            - пакетный менеджер (pkg help)\n"
+        "  rx <путь>            - приём файла по UART (hex + '.')\n"
+        "  run <app> [args...]  - запустить программу или .pbin\n"
         "  help                 - эта справка\n"
         "  ifconfig             - MAC-адрес сетевой карты\n"
         "  arping               - проверка сети (ARP к 10.0.2.2)\n"
@@ -698,7 +881,8 @@ static void print_prompt(void) {
 /* Имена команд для Tab. ДЕРЖАТЬ В СИНХРОНЕ с цепочкой else-if в shell_run():
  * добавил команду — добавь её имя сюда. */
 static const char *const COMMANDS[] = {
-    "ls", "cd", "pwd", "mkdir", "cat", "touch", "edit", "neofetch", "df", "fsinfo", "help",
+    "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "neofetch", "df", "fsinfo",
+    "apps", "cc", "pkg", "rx", "run", "help",
     "clear", "echo",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "ssh",
 };
@@ -743,10 +927,17 @@ static void exec_shell_cmd(int argc, char *argv[]) {
         else if (str_eq(argv[0], "mkdir"))    cmd_mkdir(argc, argv);
         else if (str_eq(argv[0], "cat"))      cmd_cat(argc, argv);
         else if (str_eq(argv[0], "touch"))    cmd_touch(argc, argv);
+        else if (str_eq(argv[0], "rm"))       cmd_rm(argc, argv);
+        else if (str_eq(argv[0], "mv"))       cmd_mv(argc, argv);
         else if (str_eq(argv[0], "edit"))     cmd_edit(argc, argv);
         else if (str_eq(argv[0], "neofetch")) cmd_neofetch();
         else if (str_eq(argv[0], "df"))       cmd_df();
         else if (str_eq(argv[0], "fsinfo"))   cmd_fsinfo();
+        else if (str_eq(argv[0], "apps"))     cmd_apps();
+        else if (str_eq(argv[0], "cc"))       cmd_cc(argc, argv);
+        else if (str_eq(argv[0], "pkg"))      cmd_pkg(argc, argv);
+        else if (str_eq(argv[0], "rx"))       cmd_rx(argc, argv);
+        else if (str_eq(argv[0], "run"))      cmd_run(argc, argv);
         else if (str_eq(argv[0], "ifconfig")) cmd_ifconfig();
         else if (str_eq(argv[0], "arping"))   cmd_arping();
         else if (str_eq(argv[0], "help"))     cmd_help();
@@ -758,10 +949,18 @@ static void exec_shell_cmd(int argc, char *argv[]) {
         else if (str_eq(argv[0], "nslookup")) cmd_nslookup(argc, argv);
         else if (str_eq(argv[0], "http"))     cmd_http(argc, argv);
         else if (shell_try_netcmd(argc, argv)) {}
-        else {
-            hal_console_write("неизвестная команда: ");
-            hal_console_write(argv[0]);
-            hal_console_putc('\n');
+        else if (app_find(argv[0])) {
+            app_run(argv[0], argc, argv);
+        } else {
+            char pbin_path[RAMFS_MAX_PATH_LEN];
+            path_resolve(argv[0], pbin_path, sizeof(pbin_path));
+            if (poscc_is_pbin(pbin_path) || resolve_bin_pbin(argv[0], pbin_path, sizeof(pbin_path))) {
+                poscc_exec_file(pbin_path, argc, argv);
+            } else {
+                hal_console_write("неизвестная команда: ");
+                hal_console_write(argv[0]);
+                hal_console_putc('\n');
+            }
         }
 }
 
@@ -771,6 +970,9 @@ void shell_run(void) {
     char line[CMD_BUF_SIZE];
     char *argv[CMD_MAX_ARGS];
 
+    app_backend_console_init();
+    apps_builtin_init();
+    pkg_backend_net_init();
     cmd_help();
 
     if (hal_net_init() != 0)

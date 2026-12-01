@@ -9,8 +9,9 @@
 #include "hal.h"
 #include "hal_time.h"
 
-void ramfs_init(void);   /* fs/ramfs.c        */
-void touch_main(void);   /* gui/touch/touch_ui.c — не возвращается */
+void ramfs_init(void);          /* fs/ramfs.c        */
+void app_backend_gfx_init(void); /* apps/app_runtime_gfx.c */
+void touch_main(void);          /* gui/touch/touch_ui.c — не возвращается */
 
 void kmain(uint32_t boot_magic, void *boot_info) {
     /* На x86 здесь лежит magic от Multiboot и указатель на multiboot_info,
@@ -24,6 +25,7 @@ void kmain(uint32_t boot_magic, void *boot_info) {
     hal_time_init();    /* x86: откалибровать TSC по PIT                  */
     hal_mem_init();
     ramfs_init();
+    app_backend_gfx_init();
 
     touch_main();
 

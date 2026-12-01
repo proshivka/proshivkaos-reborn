@@ -17,7 +17,7 @@
 #define WIN RAMFS_MAX_FILE_SIZE
 
 /* ---- поддельный диск в памяти ---- */
-#define DISK_SECTORS 4096   /* 2 МиБ: пул = (4096-896)/128 = 25 кластеров */
+#define DISK_SECTORS 5632   /* пул = (5632-2432)/128 = 25 кластеров */
 static uint8_t disk[DISK_SECTORS * 512];
 static int have_disk = 1;
 static long writes_left = -1;   /* -1: без ограничений; иначе после N записей "питание пропало" */
@@ -112,7 +112,7 @@ static uint8_t *slot_hdr(int idx, int copy) { return disk + (1 + (size_t)idx * 1
 
 /* Слот с данным путём; *newer — номер более свежей копии. -1, если нет. */
 static int find_slot_of(const char *path, int *newer) {
-    for (int idx = 0; idx < 48; idx++) {
+    for (int idx = 0; idx < RAMFS_MAX_ENTRIES; idx++) {
         uint8_t *h0 = slot_hdr(idx, 0), *h1 = slot_hdr(idx, 1);
         int m0 = rd32(h0) == 0x544C5350u && !strcmp((char *)h0 + 32, path);
         int m1 = rd32(h1) == 0x544C5350u && !strcmp((char *)h1 + 32, path);
@@ -165,8 +165,8 @@ static int spot_reads(const char *path, size_t len, int seed) {
 
 /* Свободное место в пуле == всё минус то, что реально занято файлами в /big. */
 static int pool_consistent(void) {
-    const ramfs_file_t *lst[48];
-    size_t n = ramfs_list_dir("/big", lst, 48), used = 0;
+    const ramfs_file_t *lst[RAMFS_MAX_ENTRIES];
+    size_t n = ramfs_list_dir("/big", lst, RAMFS_MAX_ENTRIES), used = 0;
     for (size_t i = 0; i < n; i++)
         if (!lst[i]->is_dir && lst[i]->size > RAMFS_MAX_FILE_SIZE)
             used += (lst[i]->size - RAMFS_MAX_FILE_SIZE + RAMFS_CLUSTER_BYTES - 1) / RAMFS_CLUSTER_BYTES;
@@ -198,8 +198,8 @@ int main(void) {
     CHECK(welcome_ok());
     const ramfs_file_t *f = ramfs_lookup("/root/a.txt");
     CHECK(f && strcmp(f->name, "a.txt") == 0);
-    const ramfs_file_t *lst[48];
-    CHECK(ramfs_list_dir("/root", lst, 48) == 2);
+    const ramfs_file_t *lst[RAMFS_MAX_ENTRIES];
+    CHECK(ramfs_list_dir("/root", lst, RAMFS_MAX_ENTRIES) == 2);
 
     /* 3. Перезапись файла несколько раз (чередование копий A/B) */
     for (int i = 0; i < 5; i++) {
@@ -237,7 +237,7 @@ int main(void) {
     ramfs_write("/root/a.txt", "GOOD-2", 6);
     {
         /* найдём слот и испортим актуальную копию */
-        for (int idx = 0; idx < 48; idx++) {
+        for (int idx = 0; idx < RAMFS_MAX_ENTRIES; idx++) {
             /* слот a.txt: ищем по пути в заголовках */
             for (int c = 0; c < 2; c++) {
                 uint8_t *h = disk + (1 + (size_t)idx * 18 + (size_t)c * 9) * 512;
@@ -250,7 +250,7 @@ int main(void) {
         }
         /* проще: портим обе копии по очереди и смотрим, что остаётся */
         int slot = -1;
-        for (int idx = 0; idx < 48 && slot < 0; idx++)
+        for (int idx = 0; idx < RAMFS_MAX_ENTRIES && slot < 0; idx++)
             for (int c = 0; c < 2; c++)
                 if (!strcmp((char *)disk + (1 + (size_t)idx * 18 + (size_t)c * 9) * 512 + 32, "/root/a.txt")) slot = idx;
         CHECK(slot >= 0);
@@ -560,7 +560,7 @@ int main(void) {
 
     /* 19. Диск меньше пула: обычные файлы работают, большие — отказ */
     memset(disk, 0, sizeof disk);
-    small_disk = 900;                                              /* слоты (865) есть, пула (с 896) — нет */
+    small_disk = 2400;                                             /* слоты (2305) есть, пула (с 2432) — нет */
     ramfs_init();
     CHECK(ramfs_persist_state() == RAMFS_PERSIST_FORMATTED);
     ramfs_touch("/s"); ramfs_write("/s", "ok", 2);
@@ -569,6 +569,33 @@ int main(void) {
     ramfs_init();
     CHECK(has_content("/s", "ok"));
     small_disk = 0;
+
+    /* 20. Удаление (rm) и переименование (rename) с сохранением и освобождением кластеров */
+    memset(disk, 0, sizeof disk);
+    ramfs_init();
+    CHECK(ramfs_is_dir("/bin") && ramfs_is_dir("/var") && ramfs_is_dir("/tmp"));
+    ramfs_mkdir("/pkg");
+    ramfs_touch("/pkg/a"); ramfs_write("/pkg/a", "hello", 5);
+    CHECK(ramfs_rm("/pkg") == -2);                                 /* непустой каталог нельзя удалить */
+    CHECK(ramfs_rename("/pkg/a", "/pkg/b") == 0);
+    CHECK(!ramfs_lookup("/pkg/a") && has_content("/pkg/b", "hello"));
+    ramfs_init();                                                  /* перемонтирование */
+    CHECK(!ramfs_lookup("/pkg/a") && has_content("/pkg/b", "hello"));
+    CHECK(ramfs_rm("/pkg/b") == 0);
+    CHECK(ramfs_rm("/pkg") == 0);
+    ramfs_init();
+    CHECK(!ramfs_lookup("/pkg/b") && !ramfs_lookup("/pkg"));       /* удалённое не воскресает */
+    /* Большой файл: удаление освобождает кластеры */
+    ramfs_touch("/bigrm");
+    fill_pat(bufA, WIN + 5 * (size_t)CB, 33);
+    CHECK(ramfs_write("/bigrm", (const char *)bufA, WIN + 5 * (size_t)CB) == 0);
+    uint32_t fr_before = 0, tot_before = 0, fr_after = 0, tot_after = 0;
+    ramfs_space(&fr_before, &tot_before);
+    CHECK(ramfs_rm("/bigrm") == 0);
+    ramfs_space(&fr_after, &tot_after);
+    CHECK(fr_after == fr_before + 5 * (uint32_t)CB);
+    ramfs_init();
+    CHECK(!ramfs_lookup("/bigrm") && pool_consistent());
 
     printf(fails ? "\n%d FAILED\n" : "\nALL OK\n", fails);
     return fails != 0;

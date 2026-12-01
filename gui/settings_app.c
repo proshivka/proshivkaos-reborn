@@ -15,7 +15,7 @@ void settings_app_init(settings_app_t *app, const gui_window_t *win, uint8_t *de
     gconsole_write(&app->console, "\n3 СИНИЙ  4 СЕРЫЙ");
     gconsole_write(&app->console, "\n\nРАЗРЕШЕНИЕ:");
     gconsole_write(&app->console, "\nA 320x200  B 640x480");
-    gconsole_write(&app->console, "\nC 800x600");
+    gconsole_write(&app->console, "\nC 800x600  F 1920x1080");
     gconsole_write(&app->console, "\n\nМАСШТАБ:");
     gconsole_write(&app->console, "\n5 1X  6 2X  7 3X");
 }
@@ -38,6 +38,7 @@ int settings_app_handle_char(settings_app_t *app, char c) {
         case 'a': case 'A': return SETTINGS_RES_320x200;
         case 'b': case 'B': return SETTINGS_RES_640x480;
         case 'c': case 'C': return SETTINGS_RES_800x600;
+        case 'f': case 'F': return SETTINGS_RES_1920x1080;
 
         case '5': return SETTINGS_SCALE_1;
         case '6': return SETTINGS_SCALE_2;

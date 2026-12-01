@@ -5,6 +5,7 @@
 #include "terminal_net.h"
 #include "netcore.h"
 #include "netcmd.h"
+#include "pkg.h"
 
 int hal_net_init(void);        /* arch/x86/net_rtl8139.c; то же объявлено в hal.h */
 
@@ -59,6 +60,7 @@ void terminal_net_install(void (*redraw)(void), int (*pump)(void)) {
     have_nic = (hal_net_init() == 0);
     if (have_nic) net_cfg_init();
     net_set_pump(pump);
+    pkg_backend_net_init();
 
     terminal_app_set_ext_command(net_command);
     terminal_app_set_ext_help("ifconfig arping ping dhcp udpsend nslookup http ssh");

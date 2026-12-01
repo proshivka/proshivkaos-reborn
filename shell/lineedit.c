@@ -15,6 +15,7 @@
 #include "ramfs.h"
 #include "lineedit.h"
 #include "utf8.h"
+#include "app_registry.h"
 
 #define LINE_CAP   128              /* не меньше CMD_BUF_SIZE из shell.c */
 #define HIST_MAX   16
@@ -100,13 +101,45 @@ static int is_file_cmd(const char *w, size_t wlen) {
     return 0;
 }
 
+static int has_match(const char **out, size_t n, const char *s) {
+    for (size_t i = 0; i < n; i++)
+        if (same(out[i], slen(out[i]), s)) return 1;
+    return 0;
+}
+
 static size_t collect(const char *prefix, size_t plen, int want_cmd,
                       const char *const *cmds, size_t ncmds,
                       const char **out) {
+    static char bin_names[MAX_MATCH][RAMFS_MAX_NAME_LEN];
     size_t n = 0;
     if (want_cmd) {
         for (size_t i = 0; i < ncmds && n < MAX_MATCH; i++)
             if (starts_with(cmds[i], prefix, plen)) out[n++] = cmds[i];
+
+        size_t ac = app_count();
+        for (size_t i = 0; i < ac && n < MAX_MATCH; i++) {
+            const pos_app_desc_t *a = app_get(i);
+            if (a && starts_with(a->name, prefix, plen) && !has_match(out, n, a->name))
+                out[n++] = a->name;
+        }
+
+        const ramfs_file_t *bins[RAMFS_MAX_ENTRIES];
+        size_t bn = ramfs_list_dir("/bin", bins, RAMFS_MAX_ENTRIES);
+        size_t bidx = 0;
+        for (size_t i = 0; i < bn && n < MAX_MATCH && bidx < MAX_MATCH; i++) {
+            if (bins[i]->is_dir) continue;
+            size_t nl = slen(bins[i]->name);
+            if (nl > 5 && same(bins[i]->name + nl - 5, 5, ".pbin")) {
+                size_t stem = nl - 5;
+                if (stem >= RAMFS_MAX_NAME_LEN) stem = RAMFS_MAX_NAME_LEN - 1;
+                for (size_t k = 0; k < stem; k++) bin_names[bidx][k] = bins[i]->name[k];
+                bin_names[bidx][stem] = '\0';
+                if (starts_with(bin_names[bidx], prefix, plen) && !has_match(out, n, bin_names[bidx])) {
+                    out[n++] = bin_names[bidx];
+                    bidx++;
+                }
+            }
+        }
     } else {
         const ramfs_file_t *files[RAMFS_MAX_FILES];
         size_t fn = ramfs_list(files, RAMFS_MAX_FILES);
@@ -231,6 +264,9 @@ size_t line_read(char *buf, size_t max, void (*prompt)(void),
                целиком; остаток его байтов (skip) принимаем или отбрасываем
                вместе с ним. */
             unsigned char b = (unsigned char)c;
+            /* 0xC0, 0xC1 и 0xF5..0xFF в корректном UTF-8 не встречаются — это
+               шум (например, от отсутствующего COM-порта). В строку не берём. */
+            if (b == 0xC0 || b == 0xC1 || b >= 0xF5) { skip = 0; continue; }
             if ((b & 0xC0) == 0x80) {
                 if (skip == 0) continue;               /* лишний продолжающий байт */
                 if (skip > 0 && keep) add_char(buf, &len, max, (char)b);

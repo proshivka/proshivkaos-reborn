@@ -117,8 +117,11 @@ void ramfs_init(void) {
                 extract_name(g_entries[i].path, g_entries[i].name, sizeof(g_entries[i].name));
     }
 
-    /* Корень обязан быть всегда; на повреждённом диске его могло не быть. */
+    /* Корень и базовые системные каталоги обязаны быть всегда. */
     create_entry("/", 1);
+    create_entry("/bin", 1);
+    create_entry("/var", 1);
+    create_entry("/tmp", 1);
 
     /* Приветственный файл — только на пустой системе (первый запуск или
        нет диска), чтобы не воскрешать то, что пользователь изменил. */
@@ -130,6 +133,55 @@ void ramfs_init(void) {
 
 int ramfs_touch(const char *path) { return create_entry(path, 0); }
 int ramfs_mkdir(const char *path) { return create_entry(path, 1); }
+
+static int dir_has_children(const char *norm_dir) {
+    for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) {
+        if (!g_entries[i].used || str_eq(g_entries[i].path, "/")) continue;
+        char parent[RAMFS_MAX_PATH_LEN];
+        parent_dir(g_entries[i].path, parent, sizeof(parent));
+        if (str_eq(parent, norm_dir)) return 1;
+    }
+    return 0;
+}
+
+int ramfs_rm(const char *path) {
+    char norm[RAMFS_MAX_PATH_LEN];
+    normalize_path(path, norm, sizeof(norm));
+    if (str_eq(norm, "/")) return -1;
+
+    ramfs_file_t *e = find_slot(norm);
+    if (!e) return -1;
+    if (e->is_dir && dir_has_children(norm)) return -2;
+
+    e->used = 0;
+    e->is_dir = 0;
+    e->size = 0;
+    e->path[0] = '\0';
+    e->name[0] = '\0';
+    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    return 0;
+}
+
+int ramfs_rename(const char *old_path, const char *new_path) {
+    char norm_old[RAMFS_MAX_PATH_LEN];
+    char norm_new[RAMFS_MAX_PATH_LEN];
+    normalize_path(old_path, norm_old, sizeof(norm_old));
+    normalize_path(new_path, norm_new, sizeof(norm_new));
+
+    if (str_eq(norm_old, "/") || str_eq(norm_new, "/")) return -1;
+    if (str_eq(norm_old, norm_new)) return find_slot(norm_old) ? 0 : -1;
+
+    ramfs_file_t *e = find_slot(norm_old);
+    if (!e) return -1;
+    if (e->is_dir && dir_has_children(norm_old)) return -1;
+    if (find_slot(norm_new)) return -1;
+    if (!e->is_dir && e->size > RAMFS_MAX_FILE_SIZE) return -2;
+
+    str_copy(e->path, norm_new, sizeof(e->path));
+    extract_name(norm_new, e->name, sizeof(e->name));
+    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    return 0;
+}
 
 int ramfs_write(const char *path, const char *data, size_t len) {
     char norm[RAMFS_MAX_PATH_LEN];

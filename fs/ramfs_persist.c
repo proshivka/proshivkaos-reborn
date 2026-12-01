@@ -263,7 +263,12 @@ static void read_hdr(size_t idx, unsigned copy, hdr_t *h) {
     h->ncl   = get32(g_sec + H_NCL);
     h->tcrc  = get32(g_sec + H_TCRC);
     if (h->size > RAMFS_MAX_BIG_SIZE) return;
-    if (!(h->flags & F_USED)) return;
+    if (!(h->flags & F_USED)) {
+        if (h->size != 0 || h->ncl != 0) return;
+        h->path[0] = '\0';
+        h->ok = 1;
+        return;
+    }
     if ((h->flags & F_DIR) && h->size != 0) return;
 
     /* Карта обязана быть ровно той длины, что следует из размера: v1 даёт
@@ -349,6 +354,17 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
         unsigned c = first ^ t;
         if (!h[c].ok) continue;
         if (!load_copy(idx, c, &h[c], e, t == 1)) continue;
+
+        if (!(h[c].flags & F_USED)) {
+            e->used = 0;
+            e->size = 0;
+            e->is_dir = 0;
+            e->path[0] = '\0';
+            g_seq[idx] = h[c].seq;
+            g_cur[idx] = (uint8_t)c;
+            g_ncl[idx] = 0;
+            return;
+        }
 
         for (size_t i = 0; i < RAMFS_MAX_PATH_LEN; i++) e->path[i] = h[c].path[i];
         e->is_dir = (h[c].flags & F_DIR) ? 1 : 0;
@@ -458,7 +474,7 @@ static int commit(size_t idx, const ramfs_file_t *e, uint32_t size, const uint8_
     for (size_t i = 0; i < HAL_BLK_SECTOR; i++) g_sec[i] = 0;
     put32(g_sec + H_MAGIC, PS_SLOT_MAGIC);
     put32(g_sec + H_SEQ,   seq);
-    put32(g_sec + H_FLAGS, F_USED | (e->is_dir ? F_DIR : 0));
+    put32(g_sec + H_FLAGS, (e->used ? F_USED : 0) | (e->is_dir ? F_DIR : 0));
     put32(g_sec + H_SIZE,  size);
     put32(g_sec + H_CRC,   0);
     put32(g_sec + H_NCL,   ncl);
