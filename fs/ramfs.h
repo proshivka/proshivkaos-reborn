@@ -12,7 +12,7 @@
 
 #include "hal.h"
 
-#define RAMFS_MAX_ENTRIES    48
+#define RAMFS_MAX_ENTRIES    128
 #define RAMFS_MAX_FILES      RAMFS_MAX_ENTRIES   /* алиас — старое имя, используется в shell.c */
 #define RAMFS_MAX_NAME_LEN   32    /* последний сегмент пути ("файл.txt") */
 #define RAMFS_MAX_PATH_LEN   96    /* полный путь ("/root/docs/файл.txt") */
@@ -50,6 +50,12 @@ void ramfs_init(void);   /* создаёт "/" и welcome.txt (если дере
  * вызывающего кода (см. gui/terminal_app.c) и передавайте уже полный путь. */
 int  ramfs_touch(const char *path);                        /* создать пустой файл; 0 = ok */
 int  ramfs_mkdir(const char *path);                         /* создать директорию; 0 = ok */
+/* Удалить файл или пустую директорию. 0 = ok; -1 — не найдено или "/";
+ * -2 — директория не пуста. */
+int  ramfs_rm(const char *path);
+/* Переименовать/переместить файл или пустую директорию. 0 = ok; -1 — ошибка;
+ * -2 — большой файл (> RAMFS_MAX_FILE_SIZE). */
+int  ramfs_rename(const char *old_path, const char *new_path);
 /* Заменить содержимое файла целиком. 0 = ok; -1 — нет такого файла или это
  * директория; -2 — файл не поместился (больше окна, а диска нет/мало места,
  * либо больше RAMFS_MAX_BIG_SIZE). При ошибке старое содержимое НЕ меняется. */

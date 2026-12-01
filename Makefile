@@ -242,7 +242,11 @@ CORE_SOURCES := \
     hal/hal_thread.c \
     hal/hal_blk_stub.c \
     fs/ramfs.c \
-    fs/ramfs_persist.c
+    fs/ramfs_persist.c \
+    apps/app_runtime.c \
+    apps/hello.c \
+    apps/poscc.c \
+    apps/pkg.c
 
 # --- Графика, общая для всех платформ --------------------------------------
 GFX_COMMON_SOURCES := \
@@ -274,13 +278,13 @@ ifeq ($(ARCH),x86)
   # Текстовый профиль
   TEXT_SOURCES := $(CORE_SOURCES) \
       kernel/kernel.c kernel/panic.c \
-      hal/hal_console.c \
+      hal/hal_console.c hal/hal_time_x86.c arch/x86/rtc.c arch/x86/pit.c apps/app_runtime_console.c \
       arch/x86/vga.c arch/x86/font8x16_data.c arch/x86/keyboard.c arch/x86/cpu.c \
       arch/x86/ata_pio.c \
       arch/x86/pci.c arch/x86/net_rtl8139.c arch/x86/entropy.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
       net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
-	  shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c
+	  shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM := boot/boot.asm
 
   # Графический бэкенд экрана и ввода
@@ -307,12 +311,12 @@ else ifeq ($(ARCH),x86_64)
 
   TEXT_SOURCES := $(CORE_SOURCES) $(ARCH_BASE_SOURCES) \
       kernel/kernel.c kernel/panic.c \
-      hal/hal_console_x86_64.c \
+      hal/hal_console_x86_64.c apps/app_runtime_console.c \
       arch/x86/font8x16_data.c arch/x86/keyboard.c \
       arch/x86/net_rtl8139.c arch/x86/entropy.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
       net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
-      shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c
+      shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM :=
 
   ARCH_GFX_SOURCES := arch/x86_64/hal_gfx_x86_64.c
@@ -346,10 +350,10 @@ else
 
   TEXT_SOURCES := $(CORE_SOURCES) $(ARCH_BASE_SOURCES) \
       kernel/kernel.c kernel/panic.c \
-      hal/hal_console_arm64.c hal/hal_net_stub.c hal/hal_entropy_stub.c \
+      hal/hal_console_arm64.c apps/app_runtime_console.c hal/hal_net_stub.c hal/hal_entropy_stub.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
       net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
-      shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c
+      shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM :=
 
   ARCH_GFX_SOURCES := \
@@ -399,6 +403,7 @@ endif
 # --- Оконный интерфейс (десктоп, только x86) -------------------------------
 GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     $(ARCH_GFX_SOURCES) $(ARCH_INPUT_SOURCES) \
+    apps/app_runtime_gfx.c \
     kernel/kernel_gui.c kernel/panic_gui.c \
     gui/window.c gui/wallpaper.c \
     gui/wallpaper_320x200.c gui/wallpaper_640x480.c gui/wallpaper_800x600.c \
@@ -412,7 +417,7 @@ ifneq ($(filter x86 x86_64,$(ARCH)),)
   GUI_SOURCES += arch/x86/net_rtl8139.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c net/netcmd.c \
       net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c arch/x86/entropy.c \
-      gui/terminal_net.c
+      gui/terminal_net.c apps/pkg_net.c
 endif
 
 # --- Тач-интерфейс (обе архитектуры) ---------------------------------------
@@ -421,6 +426,7 @@ endif
 # бесполезны. Фон рисуется градиентом, см. gui/touch/touch_ui.c.
 TOUCH_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     $(ARCH_GFX_SOURCES) $(ARCH_INPUT_SOURCES) \
+    apps/app_runtime_gfx.c \
     kernel/kernel_touch.c kernel/panic_gui.c \
     gui/window.c gui/cursor.c gui/gconsole.c gui/terminal_app.c \
     gui/png.c gui/gif.c \
@@ -530,7 +536,7 @@ BOOT_IMG_RAW:= $(BUILD)/proshivkaos_boot_uncompressed.img
 BOOT_IMG_SWAP:= $(BUILD)/proshivkaos_boot_swap.img
 ISO         := $(BUILD)/proshivkaos.iso
 
-.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso iso-run image bootimg help mido disk disk-reset test-fs
+.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso iso-run image bootimg help mido disk disk-reset test-fs test-api test-cc test-pkg pkg-server
 
 all: text
 
@@ -931,6 +937,31 @@ test-fs:
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs \
 	    tools/ramfs_persist_test.c fs/ramfs.c fs/ramfs_persist.c -o build/ramfs_persist_test
 	./build/ramfs_persist_test
+
+test-api:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Iapps \
+	    tools/app_api_test.c -o build/app_api_test
+	./build/app_api_test
+
+test-cc:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Iapps \
+	    tools/poscc_test.c apps/poscc.c apps/app_runtime.c apps/hello.c \
+	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
+	    -o build/poscc_test
+	./build/poscc_test
+
+test-pkg:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Iapps \
+	    tools/pkg_test.c apps/pkg.c apps/poscc.c apps/app_runtime.c apps/hello.c \
+	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
+	    -o build/pkg_test
+	./build/pkg_test
+
+pkg-server:
+	python3 tools/pkg_server.py
 
 # ============================================================================
 clean:

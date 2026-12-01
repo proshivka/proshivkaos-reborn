@@ -2,6 +2,9 @@
 #include "terminal_app.h"
 #include "hal_time.h"
 #include "utf8.h"
+#include "app_registry.h"
+#include "poscc.h"
+#include "pkg.h"
 
 static int str_eq(const char *a, const char *b) {
     while (*a && *b) { if (*a != *b) return 0; a++; b++; }
@@ -208,6 +211,79 @@ static int split_redirect(char *line, char **out_file, int *append) {
     return 0;
 }
 
+static terminal_app_t *g_active_term_app = 0;
+
+static void term_api_print(const char *s) {
+    if (g_active_term_app) gconsole_write(&g_active_term_app->console, s);
+}
+static void term_api_putc(char c) {
+    if (g_active_term_app) gconsole_putc(&g_active_term_app->console, c);
+}
+static int term_api_getc(void) {
+    return g_active_term_app ? terminal_app_raw_getc(g_active_term_app) : -1;
+}
+static void term_api_clear(void) {
+    if (g_active_term_app) gconsole_clear(&g_active_term_app->console);
+}
+static void term_api_color(uint8_t fg, uint8_t bg) {
+    (void)bg;
+    if (g_active_term_app) gconsole_set_ink(&g_active_term_app->console, fg);
+}
+static void term_api_reset_color(void) {
+    if (g_active_term_app) gconsole_set_ink(&g_active_term_app->console, g_active_term_app->console.fg);
+}
+
+static void term_bind_console(terminal_app_t *app, pos_console_ops_t *prev) {
+    app_runtime_get_console(prev);
+    pos_console_ops_t cur = {
+        .print         = term_api_print,
+        .putc          = term_api_putc,
+        .getc          = term_api_getc,
+        .getc_blocking = 0,
+        .clear         = term_api_clear,
+        .goto_xy       = 0,
+        .set_color     = term_api_color,
+        .reset_color   = term_api_reset_color
+    };
+    g_active_term_app = app;
+    app_runtime_set_console(&cur);
+}
+
+static void term_unbind_console(const pos_console_ops_t *prev) {
+    app_runtime_set_console(prev);
+    g_active_term_app = 0;
+}
+
+static void run_term_registered_app(terminal_app_t *app, const char *name, int argc, char *argv[]) {
+    pos_console_ops_t prev;
+    term_bind_console(app, &prev);
+    gconsole_putc(&app->console, '\n');
+    app_run(name, argc, argv);
+    term_unbind_console(&prev);
+}
+
+static void make_pbin_path(const char *src_path, char *out, size_t max) {
+    size_t len = 0;
+    while (src_path[len] && len < max - 6) { out[len] = src_path[len]; len++; }
+    out[len] = '\0';
+    if (len >= 2 && out[len - 2] == '.' && out[len - 1] == 'c') len -= 2;
+    const char *ext = ".pbin";
+    for (size_t i = 0; ext[i] && len < max - 1; i++) out[len++] = ext[i];
+    out[len] = '\0';
+}
+
+static int resolve_bin_pbin(const char *name, char *out, size_t max) {
+    if (!name || !name[0]) return 0;
+    size_t n = 0;
+    const char *pfx = "/bin/";
+    for (size_t i = 0; pfx[i] && n < max - 1; i++) out[n++] = pfx[i];
+    for (size_t i = 0; name[i] && n < max - 6; i++) out[n++] = name[i];
+    const char *ext = ".pbin";
+    for (size_t i = 0; ext[i] && n < max - 1; i++) out[n++] = ext[i];
+    out[n] = '\0';
+    return poscc_is_pbin(out);
+}
+
 static void exec_command(terminal_app_t *app, char *line) {
     char *argv[TERM_MAX_ARGS];
     int argc = tokenize(line, argv, TERM_MAX_ARGS);
@@ -283,6 +359,20 @@ static void exec_command(terminal_app_t *app, char *line) {
         resolve_path(app, argv[1], path, sizeof(path));
         ramfs_touch(path);
         gconsole_write(&app->console, "\nготово");
+
+    } else if (str_eq(argv[0], "rm")) {
+        if (argc < 2) { print_error(app, "использование: rm <путь>"); return; }
+        resolve_path(app, argv[1], path, sizeof(path));
+        int rc = ramfs_rm(path);
+        if (rc == -2) print_error(app, "каталог не пуст");
+        else if (rc != 0) print_error(app, "не удалось удалить");
+
+    } else if (str_eq(argv[0], "mv")) {
+        if (argc < 3) { print_error(app, "использование: mv <откуда> <куда>"); return; }
+        char dst[RAMFS_MAX_PATH_LEN];
+        resolve_path(app, argv[1], path, sizeof(path));
+        resolve_path(app, argv[2], dst, sizeof(dst));
+        if (ramfs_rename(path, dst) != 0) print_error(app, "не удалось переместить");
 
     } else if (str_eq(argv[0], "edit")) {
         if (argc < 2) { print_error(app, "использование: edit <файл>"); return; }
@@ -379,9 +469,93 @@ static void exec_command(terminal_app_t *app, char *line) {
             write_padded(&app->console, ramfs_persist_errors(), 1);
         }
 
+    } else if (str_eq(argv[0], "apps")) {
+        size_t n = app_count();
+        if (n == 0) {
+            gconsole_write(&app->console, "\nнет зарегистрированных программ");
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                const pos_app_desc_t *a = app_get(i);
+                gconsole_write(&app->console, "\n  ");
+                gconsole_write(&app->console, a->name);
+                if (a->desc && a->desc[0]) {
+                    gconsole_write(&app->console, " - ");
+                    gconsole_write(&app->console, a->desc);
+                }
+            }
+        }
+
+    } else if (str_eq(argv[0], "cc")) {
+        if (argc < 2) {
+            print_error(app, "использование: cc <file.c> [-o out.pbin] | cc -r <file.c>");
+        } else if (str_eq(argv[1], "-r")) {
+            if (argc < 3) {
+                print_error(app, "использование: cc -r <file.c> [args...]");
+            } else {
+                resolve_path(app, argv[2], path, sizeof(path));
+                pos_console_ops_t prev;
+                term_bind_console(app, &prev);
+                gconsole_putc(&app->console, '\n');
+                poscc_compile_and_run(path, argc - 2, &argv[2]);
+                term_unbind_console(&prev);
+            }
+        } else {
+            char out_path[RAMFS_MAX_PATH_LEN];
+            resolve_path(app, argv[1], path, sizeof(path));
+            if (argc >= 4 && str_eq(argv[2], "-o")) {
+                resolve_path(app, argv[3], out_path, sizeof(out_path));
+            } else {
+                make_pbin_path(path, out_path, sizeof(out_path));
+            }
+            pos_console_ops_t prev;
+            term_bind_console(app, &prev);
+            gconsole_putc(&app->console, '\n');
+            if (poscc_compile_file(path, out_path) == 0) {
+                gconsole_write(&app->console, "собрано: ");
+                gconsole_write(&app->console, out_path);
+            }
+            term_unbind_console(&prev);
+        }
+
+    } else if (str_eq(argv[0], "pkg")) {
+        pos_console_ops_t prev;
+        term_bind_console(app, &prev);
+        gconsole_putc(&app->console, '\n');
+        if (argc >= 3 && str_eq(argv[1], "install")) {
+            resolve_path(app, argv[2], path, sizeof(path));
+            if (ramfs_lookup(path)) {
+                char *new_argv[4] = { argv[0], argv[1], path, 0 };
+                pkg_cmd(3, new_argv);
+            } else {
+                pkg_cmd(argc, argv);
+            }
+        } else {
+            pkg_cmd(argc, argv);
+        }
+        term_unbind_console(&prev);
+
+    } else if (str_eq(argv[0], "run")) {
+        if (argc < 2) {
+            print_error(app, "использование: run <программа|файл.pbin> [аргументы...]");
+        } else if (app_find(argv[1])) {
+            run_term_registered_app(app, argv[1], argc - 1, &argv[1]);
+        } else {
+            resolve_path(app, argv[1], path, sizeof(path));
+            pos_console_ops_t prev;
+            term_bind_console(app, &prev);
+            if (poscc_is_pbin(path) || resolve_bin_pbin(argv[1], path, sizeof(path))) {
+                gconsole_putc(&app->console, '\n');
+                poscc_exec_file(path, argc - 1, &argv[1]);
+                term_unbind_console(&prev);
+            } else {
+                term_unbind_console(&prev);
+                print_error(app, "программа не найдена");
+            }
+        }
+
     } else if (str_eq(argv[0], "help")) {
-        gconsole_write(&app->console, "\nls cd pwd mkdir cat touch edit echo");
-        gconsole_write(&app->console, "\nclear date uptime neofetch df fsinfo help");
+        gconsole_write(&app->console, "\nls cd pwd mkdir cat touch rm mv edit echo");
+        gconsole_write(&app->console, "\nclear date uptime neofetch df fsinfo apps cc pkg run help");
         if (ext_help) {
             gconsole_putc(&app->console, '\n');
             gconsole_write(&app->console, ext_help);
@@ -390,8 +564,21 @@ static void exec_command(terminal_app_t *app, char *line) {
     } else if (ext_cmd && ext_cmd(app, argc, argv)) {
         /* выполнена внешней командой (сеть) */
 
+    } else if (app_find(argv[0])) {
+        run_term_registered_app(app, argv[0], argc, argv);
+
     } else {
-        print_error(app, "неизвестная команда");
+        resolve_path(app, argv[0], path, sizeof(path));
+        pos_console_ops_t prev;
+        term_bind_console(app, &prev);
+        if (poscc_is_pbin(path) || resolve_bin_pbin(argv[0], path, sizeof(path))) {
+            gconsole_putc(&app->console, '\n');
+            poscc_exec_file(path, argc, argv);
+            term_unbind_console(&prev);
+        } else {
+            term_unbind_console(&prev);
+            print_error(app, "неизвестная команда");
+        }
     }
 }
 
@@ -470,6 +657,7 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
 
     ramfs_mkdir(TERM_HOME_DIR);
     str_copy(app->cwd, TERM_HOME_DIR, sizeof(app->cwd));
+    apps_builtin_init();
 
     gconsole_write(&app->console, "Терминал proshivkaOS");
     print_prompt(app);
@@ -478,11 +666,11 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
 /* ---------------- Автодополнение по Tab ---------------- */
 
 static const char *const TERM_CMDS[] = {
-    "ls", "cd", "pwd", "mkdir", "cat", "touch", "edit", "clear",
-    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "help",
+    "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "clear",
+    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "pkg", "run", "help",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "ssh",
 };
-#define TERM_LOCAL_CMD_COUNT 15
+#define TERM_LOCAL_CMD_COUNT 21
 #define TERM_ALL_CMD_COUNT   (sizeof(TERM_CMDS) / sizeof(TERM_CMDS[0]))
 
 static const char *const TERM_FILE_CMDS[] = { "ls", "cd", "cat", "edit", "touch", "mkdir" };
@@ -528,11 +716,40 @@ static void autocomplete(terminal_app_t *app) {
     }
 
     const char *m[64];
+    static char bin_names[64][RAMFS_MAX_NAME_LEN];
     size_t n = 0;
     if (first) {
         size_t ncmds = ext_cmd ? TERM_ALL_CMD_COUNT : TERM_LOCAL_CMD_COUNT;
         for (size_t i = 0; i < ncmds && n < 64; i++)
             if (starts_with(TERM_CMDS[i], app->line + ws, plen)) m[n++] = TERM_CMDS[i];
+
+        size_t ac = app_count();
+        for (size_t i = 0; i < ac && n < 64; i++) {
+            const pos_app_desc_t *ad = app_get(i);
+            if (!ad || !starts_with(ad->name, app->line + ws, plen)) continue;
+            int dup = 0;
+            for (size_t j = 0; j < n; j++) if (str_eq(m[j], ad->name)) { dup = 1; break; }
+            if (!dup) m[n++] = ad->name;
+        }
+
+        const ramfs_file_t *bins[RAMFS_MAX_ENTRIES];
+        size_t bn = ramfs_list_dir("/bin", bins, RAMFS_MAX_ENTRIES);
+        size_t bidx = 0;
+        for (size_t i = 0; i < bn && n < 64 && bidx < 64; i++) {
+            if (bins[i]->is_dir) continue;
+            size_t nl = str_len(bins[i]->name);
+            if (nl > 5 && str_eq(bins[i]->name + nl - 5, ".pbin")) {
+                size_t stem = nl - 5;
+                if (stem >= RAMFS_MAX_NAME_LEN) stem = RAMFS_MAX_NAME_LEN - 1;
+                for (size_t k = 0; k < stem; k++) bin_names[bidx][k] = bins[i]->name[k];
+                bin_names[bidx][stem] = '\0';
+                if (starts_with(bin_names[bidx], app->line + ws, plen)) {
+                    int dup = 0;
+                    for (size_t j = 0; j < n; j++) if (str_eq(m[j], bin_names[bidx])) { dup = 1; break; }
+                    if (!dup) { m[n++] = bin_names[bidx]; bidx++; }
+                }
+            }
+        }
     } else {
         const ramfs_file_t *files[RAMFS_MAX_ENTRIES];
         size_t fn = ramfs_list_dir(app->cwd, files, RAMFS_MAX_ENTRIES);
