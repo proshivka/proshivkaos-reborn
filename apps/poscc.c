@@ -10,13 +10,20 @@
 /* ---------------- Ограничения компилятора и ВМ ---------------- */
 
 #define POSCC_MAX_SRC       16384
-#define POSCC_MAX_CODE      16384
+#define POSCC_MAX_CODE      24576
 #define POSCC_MAX_DATA      4096
-#define POSCC_MAX_SYMS      256
+#define POSCC_MAX_SYMS      384
 #define POSCC_MAX_DEFINES   64
-#define POSCC_MAX_CALL_FIX  128
+#define POSCC_MAX_CALL_FIX  192
 #define POSCC_MAX_LOOP_BRK  64
 #define POSCC_MAX_IDENT     48
+#define POSCC_MAX_STRUCTS   16
+#define POSCC_MAX_FIELDS    16
+#define POSCC_MAX_METHODS   16
+#define POSCC_MAX_PARAMS    8
+#define POSCC_MAX_INLINES   48
+#define POSCC_MAX_DTOR_VARS 64
+#define POSCC_MAX_USING_NS  8
 #define POSCC_VM_EVAL_CAP   512
 #define POSCC_VM_MEM_CAP    16384
 #define POSCC_VM_DATA_CAP   8192
@@ -185,34 +192,90 @@ enum {
     SYS_STRCMP,
     SYS_STRCPY,
     SYS_MEMSET,
-    SYS_MEMCPY
+    SYS_MEMCPY,
+    SYS_PRINT_INT,
+    SYS_PRINT_BOOL
 };
 
 /* ---------------- Типы и символы ---------------- */
 
 enum {
     TY_VOID = 0,
+    TY_BOOL,
     TY_CHAR,
     TY_UCHAR,
     TY_INT,
     TY_UINT,
     TY_LONG,
-    TY_ULONG
+    TY_ULONG,
+    TY_STRUCT
 };
 
 typedef struct {
-    uint8_t base;
-    uint8_t ptr_depth;
-    uint8_t is_array;
+    uint8_t  base;
+    uint8_t  ptr_depth;
+    uint8_t  is_array;
+    uint8_t  is_ref;
+    int16_t  struct_id;
     uint32_t array_len;
 } ctype_t;
+
+typedef struct {
+    char    name[POSCC_MAX_IDENT];
+    ctype_t type;
+    int32_t offset;
+    uint8_t is_private;
+} struct_field_t;
+
+typedef struct {
+    char    name[POSCC_MAX_IDENT];
+    char    mangled[POSCC_MAX_IDENT];
+    int     sym_idx;
+    ctype_t ret_type;
+    uint8_t is_private;
+    uint8_t is_ctor;
+    uint8_t is_dtor;
+    int     param_count;
+} struct_method_t;
+
+typedef struct {
+    char            name[POSCC_MAX_IDENT];
+    uint32_t        size;
+    int             is_class;
+    int             base_id;
+    struct_field_t  fields[POSCC_MAX_FIELDS];
+    int             field_count;
+    struct_method_t methods[POSCC_MAX_METHODS];
+    int             method_count;
+    int             has_dtor;
+    int             dtor_sym_idx;
+} struct_def_t;
+
+typedef struct {
+    int     struct_id;
+    int     sym_idx;
+    int     is_ctor;
+    int     is_dtor;
+    size_t  body_pos;
+    int     body_line;
+    size_t  end_pos;
+    int     end_line;
+} inline_method_t;
+
+typedef struct {
+    int32_t offset;
+    int     dtor_sym_idx;
+    int     scope_depth;
+} dtor_var_t;
 
 enum {
     SYM_GLOBAL = 1,
     SYM_LOCAL,
     SYM_FUNC,
     SYM_SYSCALL,
-    SYM_CONST
+    SYM_CONST,
+    SYM_OSTREAM,
+    SYM_ENDL
 };
 
 typedef struct {
@@ -223,6 +286,7 @@ typedef struct {
     int64_t  const_val;  /* for SYM_CONST */
     int      defined;    /* for SYM_FUNC */
     int      param_count;
+    ctype_t  param_types[POSCC_MAX_PARAMS];
 } sym_t;
 
 typedef struct {
@@ -245,19 +309,27 @@ enum {
     TK_STR,
     TK_IDENT,
     /* Ключевые слова */
-    TK_VOID, TK_CHAR, TK_INT, TK_LONG, TK_UNSIGNED, TK_CONST, TK_STATIC,
+    TK_VOID, TK_BOOL, TK_CHAR, TK_INT, TK_LONG, TK_UNSIGNED, TK_CONST, TK_STATIC,
     TK_UINT8, TK_INT32, TK_UINT32, TK_UINT64, TK_INT64, TK_SIZE_T,
     TK_IF, TK_ELSE, TK_WHILE, TK_FOR, TK_RETURN, TK_BREAK, TK_CONTINUE, TK_SIZEOF,
+    TK_STRUCT,
+    /* Ключевые слова C++ */
+    TK_CLASS, TK_PUBLIC, TK_PRIVATE, TK_PROTECTED,
+    TK_NEW, TK_DELETE, TK_THIS, TK_TRUE, TK_FALSE, TK_NULLPTR,
+    TK_NAMESPACE, TK_USING, TK_AUTO, TK_INLINE, TK_VIRTUAL, TK_OVERRIDE,
+    TK_STATIC_CAST, TK_REINTERPRET_CAST, TK_CONST_CAST,
     /* Многосимвольные операторы */
     TK_EQ, TK_NE, TK_LE, TK_GE, TK_SHL, TK_SHR,
     TK_LAND, TK_LOR, TK_INC, TK_DEC,
-    TK_ADD_EQ, TK_SUB_EQ, TK_MUL_EQ, TK_DIV_EQ, TK_MOD_EQ
+    TK_ADD_EQ, TK_SUB_EQ, TK_MUL_EQ, TK_DIV_EQ, TK_MOD_EQ,
+    TK_ARROW, TK_SCOPE
 };
 
 /* ---------------- Состояние компилятора ---------------- */
 
 typedef struct {
     const char *filename;
+    int         cpp_mode;
     char        src[POSCC_MAX_SRC + 1];
     size_t      src_len;
     size_t      pos;
@@ -278,6 +350,21 @@ typedef struct {
     int         sym_count;
     int         local_start;
     int32_t     local_bytes;
+
+    struct_def_t structs[POSCC_MAX_STRUCTS];
+    int          struct_count;
+    inline_method_t inlines[POSCC_MAX_INLINES];
+    int          inline_count;
+
+    dtor_var_t  dtor_vars[POSCC_MAX_DTOR_VARS];
+    int         dtor_var_count;
+    int         scope_depth;
+
+    int         cur_class_id;
+    int32_t     cur_this_off;
+    char        cur_ns[POSCC_MAX_IDENT];
+    char        using_ns[POSCC_MAX_USING_NS][POSCC_MAX_IDENT];
+    int         using_ns_count;
 
     def_t       defs[POSCC_MAX_DEFINES];
     int         def_count;
@@ -315,6 +402,11 @@ static void cc_error(const char *msg) {
 
 /* ---------------- Вспомогательные функции типов ---------------- */
 
+static ctype_t make_ctype(uint8_t base, uint8_t ptr_depth) {
+    ctype_t t = { base, ptr_depth, 0, 0, -1, 0 };
+    return t;
+}
+
 static size_t ctype_size(ctype_t t) {
     if (t.is_array) {
         ctype_t elem = t;
@@ -324,15 +416,27 @@ static size_t ctype_size(ctype_t t) {
     }
     if (t.ptr_depth > 0) return sizeof(uintptr_t);
     switch (t.base) {
-        case TY_VOID:  return 0;
+        case TY_VOID:   return 0;
+        case TY_BOOL:
         case TY_CHAR:
-        case TY_UCHAR: return 1;
+        case TY_UCHAR:  return 1;
         case TY_INT:
-        case TY_UINT:  return 4;
+        case TY_UINT:   return 4;
         case TY_LONG:
-        case TY_ULONG: return 8;
-        default:       return 4;
+        case TY_ULONG:  return 8;
+        case TY_STRUCT:
+            if (t.struct_id >= 0 && t.struct_id < g_cc.struct_count) {
+                uint32_t sz = g_cc.structs[t.struct_id].size;
+                return sz > 0 ? (size_t)sz : 1;
+            }
+            return 8;
+        default:        return 4;
     }
+}
+
+static size_t ctype_slot_size(ctype_t t) {
+    if (t.is_ref) return sizeof(uintptr_t);
+    return ctype_size(t);
 }
 
 static size_t ctype_deref_size(ctype_t t) {
@@ -349,6 +453,12 @@ static size_t ctype_deref_size(ctype_t t) {
 
 static int ctype_is_ptr_like(ctype_t t) {
     return t.ptr_depth > 0 || t.is_array;
+}
+
+static int ctype_eq(ctype_t a, ctype_t b) {
+    return a.base == b.base && a.ptr_depth == b.ptr_depth &&
+           a.is_array == b.is_array && a.is_ref == b.is_ref &&
+           a.struct_id == b.struct_id;
 }
 
 /* ---------------- Эмиссия байткода ---------------- */
@@ -396,9 +506,11 @@ static uint32_t add_string_literal(const char *s, size_t len) {
 static void emit_load(ctype_t t) {
     if (t.is_array) return; /* массив распадается в адрес, не загружаем */
     if (t.ptr_depth > 0) { emit_u8(OP_LOADPTR); return; }
+    if (t.base == TY_STRUCT) return; /* объект структуры остаётся адресом */
     switch (t.base) {
-        case TY_CHAR:  emit_u8(OP_LOAD8); break;
+        case TY_BOOL:
         case TY_UCHAR: emit_u8(OP_LOADU8); break;
+        case TY_CHAR:  emit_u8(OP_LOAD8); break;
         case TY_INT:   emit_u8(OP_LOAD32); break;
         case TY_UINT:  emit_u8(OP_LOADU32); break;
         case TY_LONG:
@@ -410,6 +522,11 @@ static void emit_load(ctype_t t) {
 static void emit_store(ctype_t t) {
     if (t.ptr_depth > 0) { emit_u8(OP_STOREPTR); return; }
     switch (t.base) {
+        case TY_BOOL:
+            emit_u8(OP_NOT);
+            emit_u8(OP_NOT);
+            emit_u8(OP_STORE8);
+            break;
         case TY_CHAR:
         case TY_UCHAR: emit_u8(OP_STORE8); break;
         case TY_INT:
@@ -650,6 +767,30 @@ static void next_tok(void) {
         if (c_strcmp(g_cc.tok_str, "break") == 0)    { g_cc.tok = TK_BREAK; return; }
         if (c_strcmp(g_cc.tok_str, "continue") == 0) { g_cc.tok = TK_CONTINUE; return; }
         if (c_strcmp(g_cc.tok_str, "sizeof") == 0)   { g_cc.tok = TK_SIZEOF; return; }
+        if (c_strcmp(g_cc.tok_str, "struct") == 0)   { g_cc.tok = TK_STRUCT; return; }
+
+        if (g_cc.cpp_mode) {
+            if (c_strcmp(g_cc.tok_str, "bool") == 0)             { g_cc.tok = TK_BOOL; return; }
+            if (c_strcmp(g_cc.tok_str, "true") == 0)             { g_cc.tok = TK_TRUE; return; }
+            if (c_strcmp(g_cc.tok_str, "false") == 0)            { g_cc.tok = TK_FALSE; return; }
+            if (c_strcmp(g_cc.tok_str, "nullptr") == 0)          { g_cc.tok = TK_NULLPTR; return; }
+            if (c_strcmp(g_cc.tok_str, "class") == 0)            { g_cc.tok = TK_CLASS; return; }
+            if (c_strcmp(g_cc.tok_str, "public") == 0)           { g_cc.tok = TK_PUBLIC; return; }
+            if (c_strcmp(g_cc.tok_str, "private") == 0)          { g_cc.tok = TK_PRIVATE; return; }
+            if (c_strcmp(g_cc.tok_str, "protected") == 0)        { g_cc.tok = TK_PROTECTED; return; }
+            if (c_strcmp(g_cc.tok_str, "new") == 0)              { g_cc.tok = TK_NEW; return; }
+            if (c_strcmp(g_cc.tok_str, "delete") == 0)           { g_cc.tok = TK_DELETE; return; }
+            if (c_strcmp(g_cc.tok_str, "this") == 0)             { g_cc.tok = TK_THIS; return; }
+            if (c_strcmp(g_cc.tok_str, "namespace") == 0)        { g_cc.tok = TK_NAMESPACE; return; }
+            if (c_strcmp(g_cc.tok_str, "using") == 0)            { g_cc.tok = TK_USING; return; }
+            if (c_strcmp(g_cc.tok_str, "auto") == 0)             { g_cc.tok = TK_AUTO; return; }
+            if (c_strcmp(g_cc.tok_str, "inline") == 0)           { g_cc.tok = TK_INLINE; return; }
+            if (c_strcmp(g_cc.tok_str, "virtual") == 0)          { g_cc.tok = TK_VIRTUAL; return; }
+            if (c_strcmp(g_cc.tok_str, "override") == 0)         { g_cc.tok = TK_OVERRIDE; return; }
+            if (c_strcmp(g_cc.tok_str, "static_cast") == 0)      { g_cc.tok = TK_STATIC_CAST; return; }
+            if (c_strcmp(g_cc.tok_str, "reinterpret_cast") == 0) { g_cc.tok = TK_REINTERPRET_CAST; return; }
+            if (c_strcmp(g_cc.tok_str, "const_cast") == 0)       { g_cc.tok = TK_CONST_CAST; return; }
+        }
 
         g_cc.tok = TK_IDENT;
         return;
@@ -668,6 +809,8 @@ static void next_tok(void) {
     if (c == '|' && n == '|') { next_ch(); g_cc.tok = TK_LOR; return; }
     if (c == '+' && n == '+') { next_ch(); g_cc.tok = TK_INC; return; }
     if (c == '-' && n == '-') { next_ch(); g_cc.tok = TK_DEC; return; }
+    if (c == '-' && n == '>') { next_ch(); g_cc.tok = TK_ARROW; return; }
+    if (g_cc.cpp_mode && c == ':' && n == ':') { next_ch(); g_cc.tok = TK_SCOPE; return; }
     if (c == '+' && n == '=') { next_ch(); g_cc.tok = TK_ADD_EQ; return; }
     if (c == '-' && n == '=') { next_ch(); g_cc.tok = TK_SUB_EQ; return; }
     if (c == '*' && n == '=') { next_ch(); g_cc.tok = TK_MUL_EQ; return; }
@@ -685,9 +828,130 @@ static int expect(int tk, const char *msg) {
 
 /* ---------------- Таблица символов и встроенные API ---------------- */
 
-static int find_sym(const char *name) {
+static void qualify_name(const char *ns, const char *name, char *out, size_t max) {
+    if (!ns || !ns[0]) {
+        c_strcpy(out, name, max);
+        return;
+    }
+    size_t n = 0;
+    for (size_t i = 0; ns[i] && n < max - 1; i++) out[n++] = ns[i];
+    if (n + 2 < max) { out[n++] = ':'; out[n++] = ':'; }
+    for (size_t i = 0; name[i] && n < max - 1; i++) out[n++] = name[i];
+    out[n] = '\0';
+}
+
+static int find_sym_exact(const char *name) {
     for (int i = g_cc.sym_count - 1; i >= 0; i--) {
         if (c_strcmp(g_cc.syms[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_sym(const char *name) {
+    int idx = find_sym_exact(name);
+    if (idx >= 0 || !g_cc.cpp_mode) return idx;
+    char qname[POSCC_MAX_IDENT];
+    if (g_cc.cur_ns[0]) {
+        qualify_name(g_cc.cur_ns, name, qname, sizeof(qname));
+        idx = find_sym_exact(qname);
+        if (idx >= 0) return idx;
+    }
+    for (int u = g_cc.using_ns_count - 1; u >= 0; u--) {
+        qualify_name(g_cc.using_ns[u], name, qname, sizeof(qname));
+        idx = find_sym_exact(qname);
+        if (idx >= 0) return idx;
+    }
+    return -1;
+}
+
+static int find_func_overload(const char *name, int argc, const ctype_t *arg_types) {
+    if (!g_cc.cpp_mode) return find_sym(name);
+    /* Точное совпадение имени, числа и типов параметров */
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = g_cc.sym_count - 1; i >= 0; i--) {
+            sym_t *s = &g_cc.syms[i];
+            if (s->kind != SYM_FUNC && s->kind != SYM_SYSCALL) continue;
+            int name_match = (c_strcmp(s->name, name) == 0);
+            if (!name_match && g_cc.cur_ns[0]) {
+                char qname[POSCC_MAX_IDENT];
+                qualify_name(g_cc.cur_ns, name, qname, sizeof(qname));
+                if (c_strcmp(s->name, qname) == 0) name_match = 1;
+            }
+            if (!name_match) {
+                for (int u = 0; u < g_cc.using_ns_count; u++) {
+                    char qname[POSCC_MAX_IDENT];
+                    qualify_name(g_cc.using_ns[u], name, qname, sizeof(qname));
+                    if (c_strcmp(s->name, qname) == 0) { name_match = 1; break; }
+                }
+            }
+            if (!name_match) continue;
+            if (pass == 0 && s->param_count == argc) {
+                int exact = 1;
+                for (int a = 0; a < argc && a < POSCC_MAX_PARAMS; a++) {
+                    if (!ctype_eq(s->param_types[a], arg_types[a])) { exact = 0; break; }
+                }
+                if (exact) return i;
+            } else if (pass == 1 && s->param_count == argc) {
+                return i;
+            } else if (pass == 2) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static int find_struct(const char *name) {
+    for (int i = g_cc.struct_count - 1; i >= 0; i--) {
+        if (c_strcmp(g_cc.structs[i].name, name) == 0) return i;
+    }
+    if (g_cc.cpp_mode) {
+        char qname[POSCC_MAX_IDENT];
+        if (g_cc.cur_ns[0]) {
+            qualify_name(g_cc.cur_ns, name, qname, sizeof(qname));
+            for (int i = g_cc.struct_count - 1; i >= 0; i--) {
+                if (c_strcmp(g_cc.structs[i].name, qname) == 0) return i;
+            }
+        }
+        for (int u = g_cc.using_ns_count - 1; u >= 0; u--) {
+            qualify_name(g_cc.using_ns[u], name, qname, sizeof(qname));
+            for (int i = g_cc.struct_count - 1; i >= 0; i--) {
+                if (c_strcmp(g_cc.structs[i].name, qname) == 0) return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static int find_field(int sid, const char *name) {
+    if (sid < 0 || sid >= g_cc.struct_count) return -1;
+    struct_def_t *st = &g_cc.structs[sid];
+    for (int i = 0; i < st->field_count; i++) {
+        if (c_strcmp(st->fields[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_method(int sid, const char *name, int argc, const ctype_t *arg_types) {
+    if (sid < 0 || sid >= g_cc.struct_count) return -1;
+    struct_def_t *st = &g_cc.structs[sid];
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < st->method_count; i++) {
+            struct_method_t *m = &st->methods[i];
+            if (c_strcmp(m->name, name) != 0) continue;
+            sym_t *s = &g_cc.syms[m->sym_idx];
+            if (pass == 0 && m->param_count == argc) {
+                int exact = 1;
+                for (int a = 0; a < argc && a + 1 < POSCC_MAX_PARAMS; a++) {
+                    if (!ctype_eq(s->param_types[a + 1], arg_types[a])) { exact = 0; break; }
+                }
+                if (exact) return i;
+            } else if (pass == 1 && m->param_count == argc) {
+                return i;
+            } else if (pass == 2) {
+                return i;
+            }
+        }
     }
     return -1;
 }
@@ -705,17 +969,20 @@ static int add_sym(const char *name, uint8_t kind, ctype_t type, int32_t offset)
     g_cc.syms[idx].const_val = 0;
     g_cc.syms[idx].defined = 0;
     g_cc.syms[idx].param_count = 0;
+    for (int i = 0; i < POSCC_MAX_PARAMS; i++) {
+        g_cc.syms[idx].param_types[i] = make_ctype(TY_INT, 0);
+    }
     return idx;
 }
 
 static void add_const_sym(const char *name, int64_t val) {
-    ctype_t t = { TY_INT, 0, 0, 0 };
+    ctype_t t = make_ctype(TY_INT, 0);
     int idx = add_sym(name, SYM_CONST, t, 0);
     if (idx >= 0) g_cc.syms[idx].const_val = val;
 }
 
 static void add_syscall_sym(const char *name, int id, uint8_t ret_base, uint8_t ret_ptr, int argc) {
-    ctype_t t = { ret_base, ret_ptr, 0, 0 };
+    ctype_t t = make_ctype(ret_base, ret_ptr);
     int idx = add_sym(name, SYM_SYSCALL, t, id);
     if (idx >= 0) g_cc.syms[idx].param_count = argc;
 }
@@ -804,45 +1071,101 @@ static void init_builtins(void) {
     add_syscall_sym("strcpy", SYS_STRCPY, TY_CHAR,  1, 2);
     add_syscall_sym("memset", SYS_MEMSET, TY_VOID,  1, 3);
     add_syscall_sym("memcpy", SYS_MEMCPY, TY_VOID,  1, 3);
+
+    if (g_cc.cpp_mode) {
+        add_sym("std::cout", SYM_OSTREAM, make_ctype(TY_VOID, 0), 0);
+        add_sym("std::endl", SYM_ENDL,    make_ctype(TY_VOID, 0), 0);
+        add_syscall_sym("std::strlen", SYS_STRLEN, TY_ULONG, 0, 1);
+        add_syscall_sym("std::strcmp", SYS_STRCMP, TY_INT,   0, 2);
+        add_syscall_sym("std::strcpy", SYS_STRCPY, TY_CHAR,  1, 2);
+        add_syscall_sym("std::memset", SYS_MEMSET, TY_VOID,  1, 3);
+        add_syscall_sym("std::memcpy", SYS_MEMCPY, TY_VOID,  1, 3);
+        add_syscall_sym("std::malloc", SYS_ALLOC,  TY_VOID,  1, 1);
+        add_syscall_sym("std::free",   SYS_FREE,   TY_VOID,  0, 1);
+        add_syscall_sym("malloc",      SYS_ALLOC,  TY_VOID,  1, 1);
+        add_syscall_sym("free",        SYS_FREE,   TY_VOID,  0, 1);
+    }
 }
 
 /* ---------------- Парсер типов ---------------- */
 
 static int is_type_start(int tk) {
-    return tk == TK_VOID || tk == TK_CHAR || tk == TK_INT || tk == TK_LONG ||
-           tk == TK_UNSIGNED || tk == TK_CONST || tk == TK_STATIC ||
-           tk == TK_UINT8 || tk == TK_INT32 || tk == TK_UINT32 ||
-           tk == TK_INT64 || tk == TK_UINT64 || tk == TK_SIZE_T;
+    if (tk == TK_VOID || tk == TK_BOOL || tk == TK_CHAR || tk == TK_INT || tk == TK_LONG ||
+        tk == TK_UNSIGNED || tk == TK_CONST || tk == TK_STATIC ||
+        tk == TK_UINT8 || tk == TK_INT32 || tk == TK_UINT32 ||
+        tk == TK_INT64 || tk == TK_UINT64 || tk == TK_SIZE_T ||
+        tk == TK_STRUCT) {
+        return 1;
+    }
+    if (g_cc.cpp_mode) {
+        if (tk == TK_CLASS || tk == TK_AUTO || tk == TK_INLINE || tk == TK_VIRTUAL) return 1;
+        if (tk == TK_IDENT && find_struct(g_cc.tok_str) >= 0) return 1;
+    }
+    return 0;
 }
 
 static ctype_t parse_type(void) {
-    ctype_t t = { TY_INT, 0, 0, 0 };
+    ctype_t t = make_ctype(TY_INT, 0);
     int uns = 0;
     int seen_base = 0;
     while (is_type_start(g_cc.tok)) {
+        if (seen_base && (g_cc.tok == TK_IDENT || g_cc.tok == TK_STRUCT || g_cc.tok == TK_CLASS)) break;
         switch (g_cc.tok) {
             case TK_CONST:
-            case TK_STATIC: break;
-            case TK_UNSIGNED: uns = 1; break;
-            case TK_VOID:   t.base = TY_VOID; seen_base = 1; break;
-            case TK_CHAR:   t.base = uns ? TY_UCHAR : TY_CHAR; seen_base = 1; break;
-            case TK_INT:    t.base = uns ? TY_UINT : TY_INT; seen_base = 1; break;
-            case TK_LONG:   t.base = uns ? TY_ULONG : TY_LONG; seen_base = 1; break;
-            case TK_UINT8:  t.base = TY_UCHAR; seen_base = 1; break;
-            case TK_INT32:  t.base = TY_INT; seen_base = 1; break;
-            case TK_UINT32: t.base = TY_UINT; seen_base = 1; break;
-            case TK_INT64:  t.base = TY_LONG; seen_base = 1; break;
+            case TK_STATIC:
+            case TK_INLINE:
+            case TK_VIRTUAL:
+                next_tok();
+                continue;
+            case TK_UNSIGNED: uns = 1; next_tok(); continue;
+            case TK_VOID:   t.base = TY_VOID; seen_base = 1; next_tok(); continue;
+            case TK_BOOL:   t.base = TY_BOOL; seen_base = 1; next_tok(); continue;
+            case TK_CHAR:   t.base = uns ? TY_UCHAR : TY_CHAR; seen_base = 1; next_tok(); continue;
+            case TK_INT:    t.base = uns ? TY_UINT : TY_INT; seen_base = 1; next_tok(); continue;
+            case TK_LONG:   t.base = uns ? TY_ULONG : TY_LONG; seen_base = 1; next_tok(); continue;
+            case TK_UINT8:  t.base = TY_UCHAR; seen_base = 1; next_tok(); continue;
+            case TK_INT32:  t.base = TY_INT; seen_base = 1; next_tok(); continue;
+            case TK_UINT32: t.base = TY_UINT; seen_base = 1; next_tok(); continue;
+            case TK_INT64:  t.base = TY_LONG; seen_base = 1; next_tok(); continue;
             case TK_UINT64:
-            case TK_SIZE_T: t.base = TY_ULONG; seen_base = 1; break;
+            case TK_SIZE_T: t.base = TY_ULONG; seen_base = 1; next_tok(); continue;
+            case TK_AUTO:   t.base = TY_INT; seen_base = 1; next_tok(); continue;
+            case TK_STRUCT:
+            case TK_CLASS: {
+                next_tok();
+                if (g_cc.tok != TK_IDENT) { cc_error("expected struct/class name"); return t; }
+                int sid = find_struct(g_cc.tok_str);
+                if (sid < 0) { cc_error("unknown struct/class type"); return t; }
+                t.base = TY_STRUCT;
+                t.struct_id = (int16_t)sid;
+                seen_base = 1;
+                next_tok();
+                continue;
+            }
+            case TK_IDENT: {
+                int sid = find_struct(g_cc.tok_str);
+                if (sid >= 0) {
+                    t.base = TY_STRUCT;
+                    t.struct_id = (int16_t)sid;
+                    seen_base = 1;
+                    next_tok();
+                    continue;
+                }
+                break;
+            }
             default: break;
         }
-        next_tok();
+        break;
     }
     if (!seen_base && uns) t.base = TY_UINT;
     while (g_cc.tok == '*') {
         t.ptr_depth++;
         next_tok();
         while (g_cc.tok == TK_CONST) next_tok();
+    }
+    if (g_cc.cpp_mode && g_cc.tok == '&') {
+        t.is_ref = 1;
+        next_tok();
     }
     return t;
 }
@@ -854,13 +1177,60 @@ typedef struct {
     int     is_lval;
     int     is_const;
     int64_t const_val;
+    int     is_ostream;
+    int     is_endl;
 } expr_res_t;
 
 static expr_res_t parse_expr(void);
 static expr_res_t parse_assign(void);
+static expr_res_t load_if_lval(expr_res_t r);
+
+static int any_overload_param_is_ref(const char *name, int param_idx) {
+    if (!g_cc.cpp_mode || param_idx >= POSCC_MAX_PARAMS) return 0;
+    for (int i = g_cc.sym_count - 1; i >= 0; i--) {
+        sym_t *s = &g_cc.syms[i];
+        if (s->kind != SYM_FUNC) continue;
+        if (c_strcmp(s->name, name) == 0 && s->param_types[param_idx].is_ref) return 1;
+    }
+    return 0;
+}
+
+static int parse_call_args(const char *fn_name, int method_sid, const char *method_name,
+                           ctype_t *arg_types, int max_args) {
+    int argc = 0;
+    if (g_cc.tok != ')') {
+        for (;;) {
+            int want_ref = 0;
+            if (g_cc.cpp_mode && argc < POSCC_MAX_PARAMS) {
+                if (method_sid >= 0) {
+                    struct_def_t *st = &g_cc.structs[method_sid];
+                    for (int m = 0; m < st->method_count; m++) {
+                        if (c_strcmp(st->methods[m].name, method_name) == 0) {
+                            int si = st->methods[m].sym_idx;
+                            if (argc + 1 < POSCC_MAX_PARAMS && g_cc.syms[si].param_types[argc + 1].is_ref) {
+                                want_ref = 1;
+                                break;
+                            }
+                        }
+                    }
+                } else if (fn_name) {
+                    want_ref = any_overload_param_is_ref(fn_name, argc);
+                }
+            }
+            expr_res_t arg = parse_assign();
+            if (arg.is_lval && !want_ref) emit_load(arg.type);
+            if (argc < max_args) arg_types[argc] = arg.type;
+            argc++;
+            if (g_cc.tok == ',') { next_tok(); continue; }
+            break;
+        }
+    }
+    expect(')', "expected ')' after arguments");
+    return argc;
+}
 
 static expr_res_t parse_primary(void) {
-    expr_res_t res = { { TY_INT, 0, 0, 0 }, 0, 0, 0 };
+    expr_res_t res = { make_ctype(TY_INT, 0), 0, 0, 0, 0, 0 };
     if (g_cc.had_error) return res;
 
     if (g_cc.tok == TK_NUM) {
@@ -872,12 +1242,60 @@ static expr_res_t parse_primary(void) {
         return res;
     }
 
+    if (g_cc.tok == TK_TRUE || g_cc.tok == TK_FALSE) {
+        int64_t v = (g_cc.tok == TK_TRUE) ? 1 : 0;
+        res.type = make_ctype(TY_BOOL, 0);
+        res.is_const = 1;
+        res.const_val = v;
+        emit_u8(OP_IMM);
+        emit_i64(v);
+        next_tok();
+        return res;
+    }
+
+    if (g_cc.tok == TK_NULLPTR) {
+        res.type = make_ctype(TY_VOID, 1);
+        res.is_const = 1;
+        res.const_val = 0;
+        emit_u8(OP_IMM);
+        emit_i64(0);
+        next_tok();
+        return res;
+    }
+
+    if (g_cc.tok == TK_THIS) {
+        if (g_cc.cur_class_id < 0) {
+            cc_error("'this' used outside class method");
+            return res;
+        }
+        emit_u8(OP_ADDR_LOC);
+        emit_i32(g_cc.cur_this_off);
+        emit_u8(OP_LOADPTR);
+        res.type = make_ctype(TY_STRUCT, 1);
+        res.type.struct_id = (int16_t)g_cc.cur_class_id;
+        res.is_lval = 0;
+        next_tok();
+        return res;
+    }
+
+    if (g_cc.tok == TK_STATIC_CAST || g_cc.tok == TK_REINTERPRET_CAST || g_cc.tok == TK_CONST_CAST) {
+        next_tok();
+        expect('<', "expected '<' after cast");
+        ctype_t ct = parse_type();
+        expect('>', "expected '>' after type");
+        expect('(', "expected '('");
+        expr_res_t inner = parse_expr();
+        expect(')', "expected ')'");
+        if (inner.is_lval) emit_load(inner.type);
+        res.type = ct;
+        return res;
+    }
+
     if (g_cc.tok == TK_STR) {
         uint32_t off = add_string_literal(g_cc.tok_str, g_cc.tok_str_len);
         emit_u8(OP_ADDR_GLOB);
         emit_i32((int32_t)off);
-        res.type.base = TY_CHAR;
-        res.type.ptr_depth = 1;
+        res.type = make_ctype(TY_CHAR, 1);
         next_tok();
         return res;
     }
@@ -898,32 +1316,101 @@ static expr_res_t parse_primary(void) {
         return res;
     }
 
+    if (g_cc.cpp_mode && (g_cc.tok == TK_BOOL || g_cc.tok == TK_CHAR ||
+                          g_cc.tok == TK_INT || g_cc.tok == TK_LONG ||
+                          g_cc.tok == TK_UNSIGNED)) {
+        ctype_t ct = parse_type();
+        expect('(', "expected '(' in functional cast");
+        expr_res_t inner = parse_expr();
+        expect(')', "expected ')'");
+        if (inner.is_lval) emit_load(inner.type);
+        res.type = ct;
+        return res;
+    }
+
     if (g_cc.tok == TK_IDENT) {
         char name[POSCC_MAX_IDENT];
         c_strcpy(name, g_cc.tok_str, sizeof(name));
         next_tok();
 
-        int idx = find_sym(name);
-        if (idx < 0) {
-            cc_error("undeclared identifier");
-            return res;
+        int was_qualified = 0;
+        while (g_cc.cpp_mode && g_cc.tok == TK_SCOPE) {
+            was_qualified = 1;
+            next_tok();
+            if (g_cc.tok != TK_IDENT) { cc_error("expected identifier after '::'"); return res; }
+            char tmp[POSCC_MAX_IDENT];
+            qualify_name(name, g_cc.tok_str, tmp, sizeof(tmp));
+            c_strcpy(name, tmp, sizeof(name));
+            next_tok();
         }
-        sym_t *s = &g_cc.syms[idx];
+
+        /* Внутри метода класса проверяем поля и методы текущего класса */
+        if (g_cc.cpp_mode && !was_qualified && g_cc.cur_class_id >= 0) {
+            int loc_idx = find_sym_exact(name);
+            if (loc_idx < g_cc.local_start) {
+                int fidx = find_field(g_cc.cur_class_id, name);
+                if (fidx >= 0) {
+                    struct_field_t *f = &g_cc.structs[g_cc.cur_class_id].fields[fidx];
+                    emit_u8(OP_ADDR_LOC);
+                    emit_i32(g_cc.cur_this_off);
+                    emit_u8(OP_LOADPTR);
+                    if (f->offset != 0) {
+                        emit_u8(OP_IMM);
+                        emit_i64(f->offset);
+                        emit_u8(OP_ADD);
+                    }
+                    res.type = f->type;
+                    if (f->type.is_ref) {
+                        emit_u8(OP_LOADPTR);
+                        res.type.is_ref = 0;
+                        res.is_lval = 1;
+                    } else {
+                        res.is_lval = !f->type.is_array;
+                    }
+                    return res;
+                }
+                if (g_cc.tok == '(') {
+                    int m_any = find_method(g_cc.cur_class_id, name, 0, 0);
+                    if (m_any >= 0) {
+                        emit_u8(OP_ADDR_LOC);
+                        emit_i32(g_cc.cur_this_off);
+                        emit_u8(OP_LOADPTR);
+                        next_tok();
+                        ctype_t arg_types[POSCC_MAX_PARAMS];
+                        int argc = parse_call_args(0, g_cc.cur_class_id, name, arg_types, POSCC_MAX_PARAMS);
+                        int midx = find_method(g_cc.cur_class_id, name, argc, arg_types);
+                        if (midx < 0) { cc_error("no matching method overload"); return res; }
+                        int sidx = g_cc.structs[g_cc.cur_class_id].methods[midx].sym_idx;
+                        sym_t *ms = &g_cc.syms[sidx];
+                        emit_u8(OP_CALL);
+                        uint32_t fix_pos = g_cc.code_len;
+                        emit_i32(ms->defined ? ms->offset : 0);
+                        emit_u8((uint8_t)(argc + 1));
+                        if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                            g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                            g_cc.call_fixes[g_cc.call_fix_count].sym_idx = sidx;
+                            g_cc.call_fix_count++;
+                        }
+                        res.type = ms->type;
+                        res.is_lval = ms->type.is_ref;
+                        res.type.is_ref = 0;
+                        return res;
+                    }
+                }
+            }
+        }
 
         /* Вызов функции или сисколла */
         if (g_cc.tok == '(') {
             next_tok();
-            int argc = 0;
-            if (g_cc.tok != ')') {
-                for (;;) {
-                    expr_res_t arg = parse_assign();
-                    if (arg.is_lval) emit_load(arg.type);
-                    argc++;
-                    if (g_cc.tok == ',') { next_tok(); continue; }
-                    break;
-                }
+            ctype_t arg_types[POSCC_MAX_PARAMS];
+            int argc = parse_call_args(name, -1, 0, arg_types, POSCC_MAX_PARAMS);
+            int idx = find_func_overload(name, argc, arg_types);
+            if (idx < 0) {
+                cc_error("undeclared function");
+                return res;
             }
-            expect(')', "expected ')' after arguments");
+            sym_t *s = &g_cc.syms[idx];
 
             if (s->kind == SYM_SYSCALL) {
                 emit_u8(OP_SYSCALL);
@@ -946,6 +1433,29 @@ static expr_res_t parse_primary(void) {
                 g_cc.call_fix_count++;
             }
             res.type = s->type;
+            res.is_lval = s->type.is_ref;
+            res.type.is_ref = 0;
+            return res;
+        }
+
+        int idx = find_sym(name);
+        if (idx < 0) {
+            cc_error("undeclared identifier");
+            return res;
+        }
+        sym_t *s = &g_cc.syms[idx];
+
+        if (s->kind == SYM_OSTREAM) {
+            emit_u8(OP_IMM);
+            emit_i64(0);
+            res.is_ostream = 1;
+            return res;
+        }
+
+        if (s->kind == SYM_ENDL) {
+            emit_u8(OP_IMM);
+            emit_i64(0);
+            res.is_endl = 1;
             return res;
         }
 
@@ -961,8 +1471,15 @@ static expr_res_t parse_primary(void) {
         if (s->kind == SYM_LOCAL) {
             emit_u8(OP_ADDR_LOC);
             emit_i32(s->offset);
-            res.type = s->type;
-            res.is_lval = !s->type.is_array;
+            if (s->type.is_ref) {
+                emit_u8(OP_LOADPTR);
+                res.type = s->type;
+                res.type.is_ref = 0;
+                res.is_lval = 1;
+            } else {
+                res.type = s->type;
+                res.is_lval = !s->type.is_array;
+            }
             return res;
         }
 
@@ -1009,6 +1526,67 @@ static expr_res_t parse_postfix(void) {
                 cc_error("subscripted value is not an array or pointer");
             }
             res.is_lval = !res.type.is_array;
+        } else if (g_cc.tok == '.' || g_cc.tok == TK_ARROW) {
+            int is_arrow = (g_cc.tok == TK_ARROW);
+            next_tok();
+            if (is_arrow) {
+                if (res.is_lval) emit_load(res.type);
+                if (res.type.base != TY_STRUCT || res.type.ptr_depth != 1 || res.type.struct_id < 0) {
+                    cc_error("base operand of '->' is not a pointer to struct/class");
+                    return res;
+                }
+            } else {
+                if (res.type.base != TY_STRUCT || res.type.ptr_depth != 0 || res.type.is_array || res.type.struct_id < 0) {
+                    cc_error("member access on non-struct/class type");
+                    return res;
+                }
+            }
+            if (g_cc.tok != TK_IDENT) { cc_error("expected member name"); return res; }
+            char mname[POSCC_MAX_IDENT];
+            c_strcpy(mname, g_cc.tok_str, sizeof(mname));
+            next_tok();
+            int sid = res.type.struct_id;
+
+            if (g_cc.tok == '(') {
+                next_tok();
+                ctype_t arg_types[POSCC_MAX_PARAMS];
+                int argc = parse_call_args(0, sid, mname, arg_types, POSCC_MAX_PARAMS);
+                int midx = find_method(sid, mname, argc, arg_types);
+                if (midx < 0) { cc_error("unknown method"); return res; }
+                int sidx = g_cc.structs[sid].methods[midx].sym_idx;
+                sym_t *ms = &g_cc.syms[sidx];
+                emit_u8(OP_CALL);
+                uint32_t fix_pos = g_cc.code_len;
+                emit_i32(ms->defined ? ms->offset : 0);
+                emit_u8((uint8_t)(argc + 1));
+                if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                    g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                    g_cc.call_fixes[g_cc.call_fix_count].sym_idx = sidx;
+                    g_cc.call_fix_count++;
+                }
+                res.type = ms->type;
+                res.is_lval = ms->type.is_ref;
+                res.type.is_ref = 0;
+                res.is_const = 0;
+            } else {
+                int fidx = find_field(sid, mname);
+                if (fidx < 0) { cc_error("unknown struct/class field"); return res; }
+                struct_field_t *f = &g_cc.structs[sid].fields[fidx];
+                if (f->offset != 0) {
+                    emit_u8(OP_IMM);
+                    emit_i64(f->offset);
+                    emit_u8(OP_ADD);
+                }
+                res.type = f->type;
+                if (f->type.is_ref) {
+                    emit_u8(OP_LOADPTR);
+                    res.type.is_ref = 0;
+                    res.is_lval = 1;
+                } else {
+                    res.is_lval = !f->type.is_array;
+                }
+                res.is_const = 0;
+            }
         } else if (g_cc.tok == TK_INC || g_cc.tok == TK_DEC) {
             int is_inc = (g_cc.tok == TK_INC);
             next_tok();
@@ -1098,6 +1676,115 @@ static expr_res_t parse_unary(void) {
         r.is_lval = 0;
         return r;
     }
+    if (g_cc.tok == TK_NEW) {
+        next_tok();
+        ctype_t t = parse_type();
+        if (g_cc.tok == '[') {
+            next_tok();
+            load_if_lval(parse_expr());
+            expect(']', "expected ']' in new[]");
+            size_t esz = ctype_size(t);
+            if (esz == 0) esz = 1;
+            if (esz > 1) {
+                emit_u8(OP_IMM);
+                emit_i64((int64_t)esz);
+                emit_u8(OP_MUL);
+            }
+            emit_u8(OP_SYSCALL);
+            emit_u8(SYS_ALLOC);
+            emit_u8(1);
+            expr_res_t r = { t, 0, 0, 0, 0, 0 };
+            r.type.ptr_depth++;
+            return r;
+        }
+        size_t sz = ctype_size(t);
+        if (sz == 0) sz = 1;
+        emit_u8(OP_IMM);
+        emit_i64((int64_t)sz);
+        emit_u8(OP_SYSCALL);
+        emit_u8(SYS_ALLOC);
+        emit_u8(1);
+        if (t.base == TY_STRUCT && t.ptr_depth == 0 && t.struct_id >= 0) {
+            struct_def_t *st = &g_cc.structs[t.struct_id];
+            if (g_cc.tok == '(') {
+                emit_u8(OP_DUP);
+                next_tok();
+                ctype_t arg_types[POSCC_MAX_PARAMS];
+                int argc = parse_call_args(0, t.struct_id, st->name, arg_types, POSCC_MAX_PARAMS);
+                int midx = find_method(t.struct_id, st->name, argc, arg_types);
+                if (midx < 0) { cc_error("no matching constructor"); }
+                else {
+                    int sidx = st->methods[midx].sym_idx;
+                    sym_t *ms = &g_cc.syms[sidx];
+                    emit_u8(OP_CALL);
+                    uint32_t fix_pos = g_cc.code_len;
+                    emit_i32(ms->defined ? ms->offset : 0);
+                    emit_u8((uint8_t)(argc + 1));
+                    if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                        g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                        g_cc.call_fixes[g_cc.call_fix_count].sym_idx = sidx;
+                        g_cc.call_fix_count++;
+                    }
+                    emit_u8(OP_POP);
+                }
+            } else {
+                int midx = find_method(t.struct_id, st->name, 0, 0);
+                if (midx >= 0 && st->methods[midx].param_count == 0) {
+                    int sidx = st->methods[midx].sym_idx;
+                    sym_t *ms = &g_cc.syms[sidx];
+                    emit_u8(OP_DUP);
+                    emit_u8(OP_CALL);
+                    uint32_t fix_pos = g_cc.code_len;
+                    emit_i32(ms->defined ? ms->offset : 0);
+                    emit_u8(1);
+                    if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                        g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                        g_cc.call_fixes[g_cc.call_fix_count].sym_idx = sidx;
+                        g_cc.call_fix_count++;
+                    }
+                    emit_u8(OP_POP);
+                }
+            }
+        } else if (g_cc.tok == '(') {
+            next_tok();
+            emit_u8(OP_DUP);
+            load_if_lval(parse_expr());
+            expect(')', "expected ')' in new");
+            emit_store(t);
+            emit_u8(OP_POP);
+        }
+        expr_res_t r = { t, 0, 0, 0, 0, 0 };
+        r.type.ptr_depth++;
+        return r;
+    }
+    if (g_cc.tok == TK_DELETE) {
+        next_tok();
+        int is_arr = 0;
+        if (g_cc.tok == '[') { next_tok(); expect(']', "expected ']' in delete[]"); is_arr = 1; }
+        expr_res_t p = load_if_lval(parse_unary());
+        if (!is_arr && p.type.base == TY_STRUCT && p.type.ptr_depth == 1 && p.type.struct_id >= 0) {
+            struct_def_t *st = &g_cc.structs[p.type.struct_id];
+            if (st->has_dtor) {
+                sym_t *ds = &g_cc.syms[st->dtor_sym_idx];
+                emit_u8(OP_DUP);
+                emit_u8(OP_CALL);
+                uint32_t fix_pos = g_cc.code_len;
+                emit_i32(ds->defined ? ds->offset : 0);
+                emit_u8(1);
+                if (!ds->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                    g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                    g_cc.call_fixes[g_cc.call_fix_count].sym_idx = st->dtor_sym_idx;
+                    g_cc.call_fix_count++;
+                }
+                emit_u8(OP_POP);
+            }
+        }
+        emit_u8(OP_SYSCALL);
+        emit_u8(SYS_FREE);
+        emit_u8(1);
+        expr_res_t r = { make_ctype(TY_VOID, 0), 0, 0, 0, 0, 0 };
+        return r;
+    }
     if (g_cc.tok == TK_SIZEOF) {
         next_tok();
         size_t sz = 4;
@@ -1121,7 +1808,7 @@ static expr_res_t parse_unary(void) {
         }
         emit_u8(OP_IMM);
         emit_i64((int64_t)sz);
-        expr_res_t r = { { TY_ULONG, 0, 0, 0 }, 0, 1, (int64_t)sz };
+        expr_res_t r = { make_ctype(TY_ULONG, 0), 0, 1, (int64_t)sz, 0, 0 };
         return r;
     }
     return parse_postfix();
@@ -1177,6 +1864,31 @@ static expr_res_t parse_shift(void) {
     expr_res_t l = parse_add();
     while (g_cc.tok == TK_SHL || g_cc.tok == TK_SHR) {
         int op = g_cc.tok;
+        if (l.is_ostream && op == TK_SHL) {
+            next_tok();
+            expr_res_t r = parse_add();
+            if (r.is_endl) {
+                emit_u8(OP_POP);
+                emit_u8(OP_IMM);
+                emit_i64('\n');
+                emit_u8(OP_SYSCALL);
+                emit_u8(SYS_PUTC);
+                emit_u8(1);
+                emit_u8(OP_POP);
+            } else {
+                r = load_if_lval(r);
+                uint8_t sid = SYS_PRINT_INT;
+                if (r.type.base == TY_CHAR && r.type.ptr_depth == 1) sid = SYS_PRINT;
+                else if (r.type.base == TY_BOOL && r.type.ptr_depth == 0) sid = SYS_PRINT_BOOL;
+                else if ((r.type.base == TY_CHAR || r.type.base == TY_UCHAR) && r.type.ptr_depth == 0) sid = SYS_PUTC;
+                emit_u8(OP_SYSCALL);
+                emit_u8(sid);
+                emit_u8(1);
+                emit_u8(OP_POP);
+            }
+            l.is_ostream = 1;
+            continue;
+        }
         l = load_if_lval(l);
         next_tok();
         load_if_lval(parse_add());
@@ -1356,11 +2068,43 @@ static int32_t alloc_local_slot(size_t bytes) {
     return off;
 }
 
+static void emit_dtor_call(int32_t obj_off, int dtor_sym_idx) {
+    sym_t *ds = &g_cc.syms[dtor_sym_idx];
+    emit_u8(OP_ADDR_LOC);
+    emit_i32(obj_off);
+    emit_u8(OP_CALL);
+    uint32_t fix_pos = g_cc.code_len;
+    emit_i32(ds->defined ? ds->offset : 0);
+    emit_u8(1);
+    if (!ds->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+        g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+        g_cc.call_fixes[g_cc.call_fix_count].sym_idx = dtor_sym_idx;
+        g_cc.call_fix_count++;
+    }
+    emit_u8(OP_POP);
+}
+
+static void emit_dtors_down_to(int min_depth, int pop_vars) {
+    for (int i = g_cc.dtor_var_count - 1; i >= 0; i--) {
+        if (g_cc.dtor_vars[i].scope_depth >= min_depth) {
+            emit_dtor_call(g_cc.dtor_vars[i].offset, g_cc.dtor_vars[i].dtor_sym_idx);
+        }
+    }
+    if (pop_vars) {
+        while (g_cc.dtor_var_count > 0 &&
+               g_cc.dtor_vars[g_cc.dtor_var_count - 1].scope_depth >= min_depth) {
+            g_cc.dtor_var_count--;
+        }
+    }
+}
+
 static void parse_local_decl(void) {
+    int is_auto = (g_cc.cpp_mode && g_cc.tok == TK_AUTO);
     ctype_t base_t = parse_type();
     for (;;) {
         ctype_t t = base_t;
         while (g_cc.tok == '*') { t.ptr_depth++; next_tok(); }
+        if (g_cc.cpp_mode && g_cc.tok == '&') { t.is_ref = 1; next_tok(); }
         if (g_cc.tok != TK_IDENT) { cc_error("expected variable name"); return; }
         char name[POSCC_MAX_IDENT];
         c_strcpy(name, g_cc.tok_str, sizeof(name));
@@ -1378,10 +2122,69 @@ static void parse_local_decl(void) {
             expect(']', "expected ']'");
         }
 
-        int32_t off = alloc_local_slot(ctype_size(t));
-        add_sym(name, SYM_LOCAL, t, off);
+        int32_t off = alloc_local_slot(ctype_slot_size(t));
+        int sym_idx = add_sym(name, SYM_LOCAL, t, off);
 
-        if (g_cc.tok == '=') {
+        if (t.base == TY_STRUCT && t.ptr_depth == 0 && !t.is_array && !t.is_ref && t.struct_id >= 0) {
+            struct_def_t *st = &g_cc.structs[t.struct_id];
+            if (g_cc.tok == '(') {
+                emit_u8(OP_ADDR_LOC);
+                emit_i32(off);
+                next_tok();
+                ctype_t arg_types[POSCC_MAX_PARAMS];
+                int argc = parse_call_args(0, t.struct_id, st->name, arg_types, POSCC_MAX_PARAMS);
+                int midx = find_method(t.struct_id, st->name, argc, arg_types);
+                if (midx < 0) { cc_error("no matching constructor"); return; }
+                int csidx = st->methods[midx].sym_idx;
+                sym_t *ms = &g_cc.syms[csidx];
+                emit_u8(OP_CALL);
+                uint32_t fix_pos = g_cc.code_len;
+                emit_i32(ms->defined ? ms->offset : 0);
+                emit_u8((uint8_t)(argc + 1));
+                if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                    g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                    g_cc.call_fixes[g_cc.call_fix_count].sym_idx = csidx;
+                    g_cc.call_fix_count++;
+                }
+                emit_u8(OP_POP);
+            } else if (g_cc.tok == '=') {
+                next_tok();
+                emit_u8(OP_ADDR_LOC);
+                emit_i32(off);
+                expr_res_t rhs = parse_assign();
+                if (!ctype_eq(rhs.type, t)) { cc_error("incompatible struct initializer"); return; }
+                emit_u8(OP_IMM);
+                emit_i64((int64_t)ctype_size(t));
+                emit_u8(OP_SYSCALL);
+                emit_u8(SYS_MEMCPY);
+                emit_u8(3);
+                emit_u8(OP_POP);
+            } else {
+                int midx = find_method(t.struct_id, st->name, 0, 0);
+                if (midx >= 0 && st->methods[midx].param_count == 0) {
+                    int csidx = st->methods[midx].sym_idx;
+                    sym_t *ms = &g_cc.syms[csidx];
+                    emit_u8(OP_ADDR_LOC);
+                    emit_i32(off);
+                    emit_u8(OP_CALL);
+                    uint32_t fix_pos = g_cc.code_len;
+                    emit_i32(ms->defined ? ms->offset : 0);
+                    emit_u8(1);
+                    if (!ms->defined && g_cc.call_fix_count < POSCC_MAX_CALL_FIX) {
+                        g_cc.call_fixes[g_cc.call_fix_count].patch_pos = fix_pos;
+                        g_cc.call_fixes[g_cc.call_fix_count].sym_idx = csidx;
+                        g_cc.call_fix_count++;
+                    }
+                    emit_u8(OP_POP);
+                }
+            }
+            if (st->has_dtor && g_cc.dtor_var_count < POSCC_MAX_DTOR_VARS) {
+                g_cc.dtor_vars[g_cc.dtor_var_count].offset = off;
+                g_cc.dtor_vars[g_cc.dtor_var_count].dtor_sym_idx = st->dtor_sym_idx;
+                g_cc.dtor_vars[g_cc.dtor_var_count].scope_depth = g_cc.scope_depth;
+                g_cc.dtor_var_count++;
+            }
+        } else if (g_cc.tok == '=') {
             next_tok();
             if (t.is_array) {
                 cc_error("array initializer not supported (assign elements or use app_fs_read/memset)");
@@ -1389,9 +2192,25 @@ static void parse_local_decl(void) {
             }
             emit_u8(OP_ADDR_LOC);
             emit_i32(off);
-            load_if_lval(parse_assign());
-            emit_store(t);
-            emit_u8(OP_POP);
+            if (t.is_ref) {
+                expr_res_t rhs = parse_assign();
+                if (!rhs.is_lval) { cc_error("reference must be initialized with an lvalue"); return; }
+                emit_u8(OP_STOREPTR);
+                emit_u8(OP_POP);
+            } else {
+                expr_res_t rhs = load_if_lval(parse_assign());
+                if (is_auto && sym_idx >= 0) {
+                    t = rhs.type;
+                    t.is_array = 0;
+                    t.is_ref = base_t.is_ref;
+                    g_cc.syms[sym_idx].type = t;
+                }
+                emit_store(t);
+                emit_u8(OP_POP);
+            }
+        } else if (t.is_ref) {
+            cc_error("reference variable must be initialized");
+            return;
         }
 
         if (g_cc.tok == ',') { next_tok(); continue; }
@@ -1402,12 +2221,27 @@ static void parse_local_decl(void) {
 
 static void parse_block(void) {
     expect('{', "expected '{'");
+    g_cc.scope_depth++;
     int saved_syms = g_cc.sym_count;
     while (g_cc.tok != '}' && g_cc.tok != TK_EOF && !g_cc.had_error) {
-        if (is_type_start(g_cc.tok)) parse_local_decl();
-        else parse_stmt();
+        if (g_cc.cpp_mode && g_cc.tok == TK_USING) {
+            next_tok();
+            expect(TK_NAMESPACE, "expected 'namespace' after 'using'");
+            if (g_cc.tok != TK_IDENT) { cc_error("expected namespace name"); return; }
+            if (g_cc.using_ns_count < POSCC_MAX_USING_NS) {
+                c_strcpy(g_cc.using_ns[g_cc.using_ns_count++], g_cc.tok_str, POSCC_MAX_IDENT);
+            }
+            next_tok();
+            expect(';', "expected ';'");
+        } else if (is_type_start(g_cc.tok)) {
+            parse_local_decl();
+        } else {
+            parse_stmt();
+        }
     }
+    emit_dtors_down_to(g_cc.scope_depth, 1);
     g_cc.sym_count = saved_syms;
+    g_cc.scope_depth--;
     expect('}', "expected '}'");
 }
 
@@ -1543,6 +2377,7 @@ static void parse_stmt(void) {
             emit_u8(OP_IMM);
             emit_i64(0);
         }
+        emit_dtors_down_to(1, 0);
         emit_u8(OP_RET);
         expect(';', "expected ';'");
         return;
@@ -1555,44 +2390,571 @@ static void parse_stmt(void) {
 
 /* ---------------- Верхний уровень: глобалы и функции ---------------- */
 
+static void skip_balanced_braces(void) {
+    if (g_cc.tok != '{') return;
+    int depth = 1;
+    next_tok();
+    while (depth > 0 && g_cc.tok != TK_EOF && !g_cc.had_error) {
+        if (g_cc.tok == '{') depth++;
+        else if (g_cc.tok == '}') depth--;
+        next_tok();
+    }
+}
+
+static void skip_balanced_parens(void) {
+    if (g_cc.tok != '(') return;
+    int depth = 1;
+    next_tok();
+    while (depth > 0 && g_cc.tok != TK_EOF && !g_cc.had_error) {
+        if (g_cc.tok == '(') depth++;
+        else if (g_cc.tok == ')') depth--;
+        next_tok();
+    }
+}
+
+static void compile_func_body(int fn_idx, int class_id, int is_ctor, int is_dtor, ctype_t ret_type) {
+    int saved_syms = g_cc.sym_count;
+    int saved_class = g_cc.cur_class_id;
+    int32_t saved_this = g_cc.cur_this_off;
+    g_cc.local_bytes = 0;
+    g_cc.cur_class_id = class_id;
+
+    int param_count = 0;
+    int total_slots = 0;
+    if (class_id >= 0) {
+        ctype_t this_t = make_ctype(TY_STRUCT, 1);
+        this_t.struct_id = (int16_t)class_id;
+        int32_t this_off = alloc_local_slot(sizeof(uintptr_t));
+        g_cc.cur_this_off = this_off;
+        add_sym("this", SYM_LOCAL, this_t, this_off);
+        g_cc.syms[fn_idx].param_types[0] = this_t;
+        total_slots = 1;
+    }
+
+    expect('(', "expected '('");
+    if (g_cc.tok != ')') {
+        if (g_cc.tok == TK_VOID) {
+            next_tok();
+            if (g_cc.tok != ')') cc_error("unexpected parameter after void");
+        } else {
+            for (;;) {
+                ctype_t pt = parse_type();
+                char pname[POSCC_MAX_IDENT];
+                pname[0] = '\0';
+                if (g_cc.tok == TK_IDENT) {
+                    c_strcpy(pname, g_cc.tok_str, sizeof(pname));
+                    next_tok();
+                }
+                int32_t off = alloc_local_slot(ctype_slot_size(pt));
+                if (pname[0]) add_sym(pname, SYM_LOCAL, pt, off);
+                if (total_slots < POSCC_MAX_PARAMS) {
+                    g_cc.syms[fn_idx].param_types[total_slots] = pt;
+                }
+                param_count++;
+                total_slots++;
+                if (g_cc.tok == ',') { next_tok(); continue; }
+                break;
+            }
+        }
+    }
+    expect(')', "expected ')' after parameters");
+
+    if (g_cc.cpp_mode && g_cc.tok == TK_CONST) next_tok();
+    if (g_cc.cpp_mode && g_cc.tok == TK_OVERRIDE) next_tok();
+
+    g_cc.syms[fn_idx].offset = (int32_t)g_cc.code_len;
+    g_cc.syms[fn_idx].defined = 1;
+    g_cc.syms[fn_idx].param_count = (class_id >= 0) ? (param_count + 1) : param_count;
+    g_cc.cur_ret_type = ret_type;
+
+    emit_u8(OP_ENTER);
+    uint32_t frame_patch = g_cc.code_len;
+    emit_i32(0);
+
+    /* Список инициализации конструктора: : field1(val1), field2(val2) */
+    if (is_ctor && g_cc.tok == ':') {
+        next_tok();
+        for (;;) {
+            if (g_cc.tok != TK_IDENT) { cc_error("expected member in initializer list"); break; }
+            char fname[POSCC_MAX_IDENT];
+            c_strcpy(fname, g_cc.tok_str, sizeof(fname));
+            next_tok();
+            expect('(', "expected '(' in initializer");
+            int fidx = find_field(class_id, fname);
+            if (fidx < 0) { cc_error("unknown field in initializer list"); break; }
+            struct_field_t *f = &g_cc.structs[class_id].fields[fidx];
+            emit_u8(OP_ADDR_LOC);
+            emit_i32(g_cc.cur_this_off);
+            emit_u8(OP_LOADPTR);
+            if (f->offset != 0) {
+                emit_u8(OP_IMM);
+                emit_i64(f->offset);
+                emit_u8(OP_ADD);
+            }
+            load_if_lval(parse_expr());
+            emit_store(f->type);
+            emit_u8(OP_POP);
+            expect(')', "expected ')' in initializer");
+            if (g_cc.tok == ',') { next_tok(); continue; }
+            break;
+        }
+    }
+
+    (void)is_dtor;
+    parse_block();
+    patch_i32(frame_patch, g_cc.local_bytes);
+
+    /* Гарантированный возврат в конце функции */
+    emit_u8(OP_IMM);
+    emit_i64(0);
+    emit_u8(OP_RET);
+
+    g_cc.sym_count = saved_syms;
+    g_cc.cur_class_id = saved_class;
+    g_cc.cur_this_off = saved_this;
+}
+
+static void parse_top_level(void);
+
+static void parse_struct_or_class(int is_class) {
+    next_tok();
+    if (g_cc.tok != TK_IDENT) { cc_error("expected struct/class name"); return; }
+    char raw_name[POSCC_MAX_IDENT];
+    c_strcpy(raw_name, g_cc.tok_str, sizeof(raw_name));
+    char full_name[POSCC_MAX_IDENT];
+    qualify_name(g_cc.cur_ns, raw_name, full_name, sizeof(full_name));
+    next_tok();
+
+    if (g_cc.struct_count >= POSCC_MAX_STRUCTS) {
+        cc_error("too many structs/classes");
+        return;
+    }
+    int sid = g_cc.struct_count++;
+    struct_def_t *st = &g_cc.structs[sid];
+    c_memset(st, 0, sizeof(*st));
+    c_strcpy(st->name, full_name, POSCC_MAX_IDENT);
+    st->is_class = is_class;
+    st->base_id = -1;
+
+    /* Наследование: class Derived : public Base */
+    if (g_cc.cpp_mode && g_cc.tok == ':') {
+        next_tok();
+        if (g_cc.tok == TK_PUBLIC || g_cc.tok == TK_PRIVATE || g_cc.tok == TK_PROTECTED) next_tok();
+        if (g_cc.tok != TK_IDENT) { cc_error("expected base class name"); return; }
+        int bid = find_struct(g_cc.tok_str);
+        if (bid < 0) { cc_error("unknown base class"); return; }
+        st->base_id = bid;
+        struct_def_t *base = &g_cc.structs[bid];
+        st->size = base->size;
+        for (int i = 0; i < base->field_count && st->field_count < POSCC_MAX_FIELDS; i++) {
+            st->fields[st->field_count++] = base->fields[i];
+        }
+        for (int i = 0; i < base->method_count && st->method_count < POSCC_MAX_METHODS; i++) {
+            if (!base->methods[i].is_ctor && !base->methods[i].is_dtor) {
+                st->methods[st->method_count++] = base->methods[i];
+            }
+        }
+        next_tok();
+    }
+
+    expect('{', "expected '{' in struct/class definition");
+    int is_priv = is_class ? 1 : 0;
+    int inline_start = g_cc.inline_count;
+
+    while (g_cc.tok != '}' && g_cc.tok != TK_EOF && !g_cc.had_error) {
+        if (g_cc.cpp_mode && (g_cc.tok == TK_PUBLIC || g_cc.tok == TK_PRIVATE || g_cc.tok == TK_PROTECTED)) {
+            is_priv = (g_cc.tok != TK_PUBLIC);
+            next_tok();
+            expect(':', "expected ':' after access specifier");
+            continue;
+        }
+
+        /* Деструктор ~ClassName() */
+        if (g_cc.cpp_mode && g_cc.tok == '~') {
+            next_tok();
+            if (g_cc.tok != TK_IDENT || c_strcmp(g_cc.tok_str, raw_name) != 0) {
+                cc_error("expected class name after '~'");
+                return;
+            }
+            next_tok();
+            size_t sig_pos = g_cc.pos;
+            int sig_line = g_cc.line;
+            /* Откатимся на '(' в src чтобы compile_func_body увидел '(' */
+            while (sig_pos > 0 && g_cc.src[sig_pos - 1] != '(') sig_pos--;
+            if (sig_pos > 0) sig_pos--;
+            skip_balanced_parens();
+
+            char mname[POSCC_MAX_IDENT];
+            mname[0] = '~';
+            c_strcpy(mname + 1, raw_name, POSCC_MAX_IDENT - 1);
+            char mangled[POSCC_MAX_IDENT];
+            qualify_name(full_name, mname, mangled, POSCC_MAX_IDENT);
+            int sidx = add_sym(mangled, SYM_FUNC, make_ctype(TY_VOID, 0), 0);
+            if (sidx < 0) return;
+            g_cc.syms[sidx].param_count = 1;
+            if (st->method_count < POSCC_MAX_METHODS) {
+                struct_method_t *m = &st->methods[st->method_count++];
+                c_strcpy(m->name, mname, POSCC_MAX_IDENT);
+                c_strcpy(m->mangled, mangled, POSCC_MAX_IDENT);
+                m->sym_idx = sidx;
+                m->ret_type = make_ctype(TY_VOID, 0);
+                m->is_private = (uint8_t)is_priv;
+                m->is_dtor = 1;
+                m->param_count = 0;
+            }
+            st->has_dtor = 1;
+            st->dtor_sym_idx = sidx;
+
+            if (g_cc.tok == '{') {
+                if (g_cc.inline_count < POSCC_MAX_INLINES) {
+                    inline_method_t *inl = &g_cc.inlines[g_cc.inline_count++];
+                    inl->struct_id = sid;
+                    inl->sym_idx = sidx;
+                    inl->is_ctor = 0;
+                    inl->is_dtor = 1;
+                    inl->body_pos = sig_pos;
+                    inl->body_line = sig_line;
+                }
+                skip_balanced_braces();
+            } else {
+                expect(';', "expected ';'");
+            }
+            continue;
+        }
+
+        /* Конструктор ClassName(...) */
+        if (g_cc.cpp_mode && g_cc.tok == TK_IDENT && c_strcmp(g_cc.tok_str, raw_name) == 0) {
+            next_tok();
+            if (g_cc.tok == '(') {
+                size_t sig_pos = g_cc.pos;
+                int sig_line = g_cc.line;
+                while (sig_pos > 0 && g_cc.src[sig_pos - 1] != '(') sig_pos--;
+                if (sig_pos > 0) sig_pos--;
+
+                /* Подсчитаем число параметров без генерации кода */
+                int pcount = 0;
+                ctype_t ptypes[POSCC_MAX_PARAMS];
+                next_tok(); /* skip '(' */
+                if (g_cc.tok != ')') {
+                    for (;;) {
+                        ctype_t pt = parse_type();
+                        if (pcount < POSCC_MAX_PARAMS - 1) ptypes[pcount] = pt;
+                        pcount++;
+                        if (g_cc.tok == TK_IDENT) next_tok();
+                        if (g_cc.tok == ',') { next_tok(); continue; }
+                        break;
+                    }
+                }
+                expect(')', "expected ')'");
+
+                char mangled[POSCC_MAX_IDENT];
+                qualify_name(full_name, raw_name, mangled, POSCC_MAX_IDENT);
+                int sidx = add_sym(mangled, SYM_FUNC, make_ctype(TY_VOID, 0), 0);
+                if (sidx < 0) return;
+                g_cc.syms[sidx].param_count = pcount + 1;
+                for (int i = 0; i < pcount && i + 1 < POSCC_MAX_PARAMS; i++) {
+                    g_cc.syms[sidx].param_types[i + 1] = ptypes[i];
+                }
+                if (st->method_count < POSCC_MAX_METHODS) {
+                    struct_method_t *m = &st->methods[st->method_count++];
+                    c_strcpy(m->name, raw_name, POSCC_MAX_IDENT);
+                    c_strcpy(m->mangled, mangled, POSCC_MAX_IDENT);
+                    m->sym_idx = sidx;
+                    m->ret_type = make_ctype(TY_VOID, 0);
+                    m->is_private = (uint8_t)is_priv;
+                    m->is_ctor = 1;
+                    m->param_count = pcount;
+                }
+                if (g_cc.tok == ':' || g_cc.tok == '{') {
+                    if (g_cc.tok == ':') {
+                        while (g_cc.tok != '{' && g_cc.tok != TK_EOF) next_tok();
+                    }
+                    if (g_cc.inline_count < POSCC_MAX_INLINES) {
+                        inline_method_t *inl = &g_cc.inlines[g_cc.inline_count++];
+                        inl->struct_id = sid;
+                        inl->sym_idx = sidx;
+                        inl->is_ctor = 1;
+                        inl->is_dtor = 0;
+                        inl->body_pos = sig_pos;
+                        inl->body_line = sig_line;
+                    }
+                    skip_balanced_braces();
+                } else {
+                    expect(';', "expected ';'");
+                }
+                continue;
+            }
+            cc_error("unexpected identifier in struct/class");
+            return;
+        }
+
+        ctype_t mt = parse_type();
+        if (g_cc.tok != TK_IDENT) { cc_error("expected member name"); return; }
+        char mname[POSCC_MAX_IDENT];
+        c_strcpy(mname, g_cc.tok_str, POSCC_MAX_IDENT);
+        next_tok();
+
+        /* Метод */
+        if (g_cc.tok == '(') {
+            size_t sig_pos = g_cc.pos;
+            int sig_line = g_cc.line;
+            while (sig_pos > 0 && g_cc.src[sig_pos - 1] != '(') sig_pos--;
+            if (sig_pos > 0) sig_pos--;
+
+            int pcount = 0;
+            ctype_t ptypes[POSCC_MAX_PARAMS];
+            next_tok(); /* skip '(' */
+            if (g_cc.tok != ')') {
+                if (g_cc.tok == TK_VOID) {
+                    next_tok();
+                } else {
+                    for (;;) {
+                        ctype_t pt = parse_type();
+                        if (pcount < POSCC_MAX_PARAMS - 1) ptypes[pcount] = pt;
+                        pcount++;
+                        if (g_cc.tok == TK_IDENT) next_tok();
+                        if (g_cc.tok == ',') { next_tok(); continue; }
+                        break;
+                    }
+                }
+            }
+            expect(')', "expected ')'");
+            if (g_cc.cpp_mode && g_cc.tok == TK_CONST) next_tok();
+            if (g_cc.cpp_mode && g_cc.tok == TK_OVERRIDE) next_tok();
+
+            char mangled[POSCC_MAX_IDENT];
+            qualify_name(full_name, mname, mangled, POSCC_MAX_IDENT);
+            int sidx = add_sym(mangled, SYM_FUNC, mt, 0);
+            if (sidx < 0) return;
+            g_cc.syms[sidx].param_count = pcount + 1;
+            for (int i = 0; i < pcount && i + 1 < POSCC_MAX_PARAMS; i++) {
+                g_cc.syms[sidx].param_types[i + 1] = ptypes[i];
+            }
+            if (st->method_count < POSCC_MAX_METHODS) {
+                struct_method_t *m = &st->methods[st->method_count++];
+                c_strcpy(m->name, mname, POSCC_MAX_IDENT);
+                c_strcpy(m->mangled, mangled, POSCC_MAX_IDENT);
+                m->sym_idx = sidx;
+                m->ret_type = mt;
+                m->is_private = (uint8_t)is_priv;
+                m->param_count = pcount;
+            }
+            if (g_cc.tok == '{') {
+                if (g_cc.inline_count < POSCC_MAX_INLINES) {
+                    inline_method_t *inl = &g_cc.inlines[g_cc.inline_count++];
+                    inl->struct_id = sid;
+                    inl->sym_idx = sidx;
+                    inl->is_ctor = 0;
+                    inl->is_dtor = 0;
+                    inl->body_pos = sig_pos;
+                    inl->body_line = sig_line;
+                }
+                skip_balanced_braces();
+            } else {
+                expect(';', "expected ';'");
+            }
+            continue;
+        }
+
+        /* Поля данных */
+        for (;;) {
+            ctype_t ft = mt;
+            if (g_cc.tok == '[') {
+                next_tok();
+                if (g_cc.tok != TK_NUM || g_cc.tok_num <= 0) {
+                    cc_error("expected positive array size");
+                    return;
+                }
+                ft.is_array = 1;
+                ft.array_len = (uint32_t)g_cc.tok_num;
+                next_tok();
+                expect(']', "expected ']'");
+            }
+            size_t fsz = ctype_slot_size(ft);
+            size_t align = (fsz >= 8) ? 8 : ((fsz >= 4) ? 4 : 1);
+            st->size = (uint32_t)((st->size + align - 1u) & ~(align - 1u));
+            if (st->field_count < POSCC_MAX_FIELDS) {
+                struct_field_t *f = &st->fields[st->field_count++];
+                c_strcpy(f->name, mname, POSCC_MAX_IDENT);
+                f->type = ft;
+                f->offset = (int32_t)st->size;
+                f->is_private = (uint8_t)is_priv;
+            }
+            st->size += (uint32_t)fsz;
+            if (g_cc.tok == ',') {
+                next_tok();
+                while (g_cc.tok == '*') { mt.ptr_depth++; next_tok(); }
+                if (g_cc.tok != TK_IDENT) { cc_error("expected field name"); return; }
+                c_strcpy(mname, g_cc.tok_str, POSCC_MAX_IDENT);
+                next_tok();
+                continue;
+            }
+            break;
+        }
+        expect(';', "expected ';' after field");
+    }
+    if (st->size == 0) st->size = 1;
+    st->size = (st->size + 3u) & ~3u;
+    expect('}', "expected '}'");
+    expect(';', "expected ';' after struct/class");
+
+    /* Компилируем тела встроенных методов после закрытия class/struct */
+    if (g_cc.inline_count > inline_start) {
+        size_t resume_pos = g_cc.pos;
+        int resume_line = g_cc.line;
+        int resume_tok = g_cc.tok;
+        int64_t resume_num = g_cc.tok_num;
+        char resume_str[256];
+        c_strcpy(resume_str, g_cc.tok_str, sizeof(resume_str));
+
+        for (int i = inline_start; i < g_cc.inline_count && !g_cc.had_error; i++) {
+            inline_method_t *inl = &g_cc.inlines[i];
+            g_cc.pos = inl->body_pos;
+            g_cc.line = inl->body_line;
+            next_tok();
+            compile_func_body(inl->sym_idx, inl->struct_id, inl->is_ctor, inl->is_dtor,
+                              g_cc.syms[inl->sym_idx].type);
+        }
+        g_cc.inline_count = inline_start;
+        g_cc.pos = resume_pos;
+        g_cc.line = resume_line;
+        g_cc.tok = resume_tok;
+        g_cc.tok_num = resume_num;
+        c_strcpy(g_cc.tok_str, resume_str, sizeof(g_cc.tok_str));
+    }
+}
+
 static void parse_top_level(void) {
+    if (g_cc.cpp_mode && g_cc.tok == TK_USING) {
+        next_tok();
+        expect(TK_NAMESPACE, "expected 'namespace' after 'using'");
+        if (g_cc.tok != TK_IDENT) { cc_error("expected namespace name"); return; }
+        if (g_cc.using_ns_count < POSCC_MAX_USING_NS) {
+            c_strcpy(g_cc.using_ns[g_cc.using_ns_count++], g_cc.tok_str, POSCC_MAX_IDENT);
+        }
+        next_tok();
+        expect(';', "expected ';'");
+        return;
+    }
+
+    if (g_cc.cpp_mode && g_cc.tok == TK_NAMESPACE) {
+        next_tok();
+        if (g_cc.tok != TK_IDENT) { cc_error("expected namespace name"); return; }
+        char prev_ns[POSCC_MAX_IDENT];
+        c_strcpy(prev_ns, g_cc.cur_ns, sizeof(prev_ns));
+        char new_ns[POSCC_MAX_IDENT];
+        qualify_name(prev_ns, g_cc.tok_str, new_ns, sizeof(new_ns));
+        c_strcpy(g_cc.cur_ns, new_ns, sizeof(g_cc.cur_ns));
+        next_tok();
+        expect('{', "expected '{' after namespace");
+        while (g_cc.tok != '}' && g_cc.tok != TK_EOF && !g_cc.had_error) {
+            parse_top_level();
+        }
+        expect('}', "expected '}'");
+        c_strcpy(g_cc.cur_ns, prev_ns, sizeof(g_cc.cur_ns));
+        return;
+    }
+
+    /* struct Name { ... }; или class Name { ... }; */
+    if (g_cc.tok == TK_STRUCT || g_cc.tok == TK_CLASS) {
+        int is_cls = (g_cc.tok == TK_CLASS);
+        size_t save_pos = g_cc.pos;
+        int save_line = g_cc.line;
+        next_tok();
+        if (g_cc.tok == TK_IDENT) {
+            next_tok();
+            if (g_cc.tok == '{' || (g_cc.cpp_mode && g_cc.tok == ':')) {
+                g_cc.pos = save_pos;
+                g_cc.line = save_line;
+                g_cc.tok = is_cls ? TK_CLASS : TK_STRUCT;
+                parse_struct_or_class(is_cls);
+                return;
+            }
+        }
+        g_cc.pos = save_pos;
+        g_cc.line = save_line;
+        g_cc.tok = is_cls ? TK_CLASS : TK_STRUCT;
+    }
+
+    /* Внеклассовый конструктор/деструктор: ClassName::ClassName(...) или ClassName::~ClassName() */
+    if (g_cc.cpp_mode && g_cc.tok == TK_IDENT && find_struct(g_cc.tok_str) >= 0) {
+        int sid = find_struct(g_cc.tok_str);
+        size_t save_pos = g_cc.pos;
+        int save_line = g_cc.line;
+        char cls_name[POSCC_MAX_IDENT];
+        c_strcpy(cls_name, g_cc.tok_str, sizeof(cls_name));
+        next_tok();
+        if (g_cc.tok == TK_SCOPE) {
+            next_tok();
+            int is_dtor = 0;
+            char mname[POSCC_MAX_IDENT];
+            if (g_cc.tok == '~') {
+                is_dtor = 1;
+                next_tok();
+                mname[0] = '~';
+                c_strcpy(mname + 1, g_cc.tok_str, POSCC_MAX_IDENT - 1);
+            } else {
+                c_strcpy(mname, g_cc.tok_str, POSCC_MAX_IDENT);
+            }
+            next_tok();
+            int midx = find_method(sid, mname, 0, 0);
+            if (midx < 0) { cc_error("undeclared constructor/destructor"); return; }
+            int sidx = g_cc.structs[sid].methods[midx].sym_idx;
+            compile_func_body(sidx, sid, !is_dtor, is_dtor, make_ctype(TY_VOID, 0));
+            return;
+        }
+        g_cc.pos = save_pos;
+        g_cc.line = save_line;
+        g_cc.tok = TK_IDENT;
+        c_strcpy(g_cc.tok_str, cls_name, sizeof(g_cc.tok_str));
+    }
+
     ctype_t base_t = parse_type();
     if (g_cc.tok != TK_IDENT) { cc_error("expected identifier at top level"); return; }
 
-    char name[POSCC_MAX_IDENT];
-    c_strcpy(name, g_cc.tok_str, sizeof(name));
+    char raw_name[POSCC_MAX_IDENT];
+    c_strcpy(raw_name, g_cc.tok_str, sizeof(raw_name));
     next_tok();
+
+    /* Внеклассовый метод: RetType ClassName::Method(...) */
+    if (g_cc.cpp_mode && g_cc.tok == TK_SCOPE) {
+        int sid = find_struct(raw_name);
+        if (sid < 0) { cc_error("unknown class in qualified definition"); return; }
+        next_tok();
+        if (g_cc.tok != TK_IDENT) { cc_error("expected method name"); return; }
+        char mname[POSCC_MAX_IDENT];
+        c_strcpy(mname, g_cc.tok_str, POSCC_MAX_IDENT);
+        next_tok();
+        int midx = find_method(sid, mname, 0, 0);
+        if (midx < 0) { cc_error("undeclared class method"); return; }
+        int sidx = g_cc.structs[sid].methods[midx].sym_idx;
+        compile_func_body(sidx, sid, 0, 0, base_t);
+        return;
+    }
+
+    char name[POSCC_MAX_IDENT];
+    qualify_name(g_cc.cur_ns, raw_name, name, sizeof(name));
 
     /* Функция */
     if (g_cc.tok == '(') {
-        next_tok();
-        int fn_idx = find_sym(name);
-        if (fn_idx < 0) fn_idx = add_sym(name, SYM_FUNC, base_t, 0);
-        if (fn_idx < 0) return;
+        size_t sig_pos = g_cc.pos;
+        int sig_line = g_cc.line;
+        while (sig_pos > 0 && g_cc.src[sig_pos - 1] != '(') sig_pos--;
+        if (sig_pos > 0) sig_pos--;
 
-        int saved_syms = g_cc.sym_count;
-        g_cc.local_bytes = 0;
-
-        int param_count = 0;
-        if (g_cc.tok == TK_VOID && (peek_ch() == ')' || g_cc.src[g_cc.pos] == ')')) {
-            /* обработается ниже, но надёжнее проверить следующий токен */
-        }
+        /* Сначала узнаем число и типы параметров для перегрузки */
+        int pcount = 0;
+        ctype_t ptypes[POSCC_MAX_PARAMS];
+        next_tok(); /* skip '(' */
         if (g_cc.tok != ')') {
             if (g_cc.tok == TK_VOID) {
                 next_tok();
-                if (g_cc.tok != ')') cc_error("unexpected parameter after void");
             } else {
                 for (;;) {
                     ctype_t pt = parse_type();
-                    char pname[POSCC_MAX_IDENT];
-                    pname[0] = '\0';
-                    if (g_cc.tok == TK_IDENT) {
-                        c_strcpy(pname, g_cc.tok_str, sizeof(pname));
-                        next_tok();
-                    }
-                    int32_t off = alloc_local_slot(ctype_size(pt));
-                    if (pname[0]) add_sym(pname, SYM_LOCAL, pt, off);
-                    param_count++;
+                    if (pcount < POSCC_MAX_PARAMS) ptypes[pcount] = pt;
+                    pcount++;
+                    if (g_cc.tok == TK_IDENT) next_tok();
                     if (g_cc.tok == ',') { next_tok(); continue; }
                     break;
                 }
@@ -1600,31 +2962,38 @@ static void parse_top_level(void) {
         }
         expect(')', "expected ')' after parameters");
 
+        int fn_idx = -1;
+        if (g_cc.cpp_mode) {
+            for (int i = g_cc.sym_count - 1; i >= 0; i--) {
+                sym_t *s = &g_cc.syms[i];
+                if (s->kind == SYM_FUNC && c_strcmp(s->name, name) == 0 && s->param_count == pcount) {
+                    int exact = 1;
+                    for (int a = 0; a < pcount && a < POSCC_MAX_PARAMS; a++) {
+                        if (!ctype_eq(s->param_types[a], ptypes[a])) { exact = 0; break; }
+                    }
+                    if (exact) { fn_idx = i; break; }
+                }
+            }
+        } else {
+            fn_idx = find_sym_exact(name);
+        }
+        if (fn_idx < 0) fn_idx = add_sym(name, SYM_FUNC, base_t, 0);
+        if (fn_idx < 0) return;
+        g_cc.syms[fn_idx].param_count = pcount;
+        for (int a = 0; a < pcount && a < POSCC_MAX_PARAMS; a++) {
+            g_cc.syms[fn_idx].param_types[a] = ptypes[a];
+        }
+
         if (g_cc.tok == ';') {
             next_tok();
-            g_cc.sym_count = saved_syms;
-            g_cc.syms[fn_idx].param_count = param_count;
             return;
         }
 
-        g_cc.syms[fn_idx].offset = (int32_t)g_cc.code_len;
-        g_cc.syms[fn_idx].defined = 1;
-        g_cc.syms[fn_idx].param_count = param_count;
-        g_cc.cur_ret_type = base_t;
-
-        emit_u8(OP_ENTER);
-        uint32_t frame_patch = g_cc.code_len;
-        emit_i32(0);
-
-        parse_block();
-        patch_i32(frame_patch, g_cc.local_bytes);
-
-        /* Гарантированный возврат в конце функции */
-        emit_u8(OP_IMM);
-        emit_i64(0);
-        emit_u8(OP_RET);
-
-        g_cc.sym_count = saved_syms;
+        /* Откатываемся на '(' и компилируем тело через compile_func_body */
+        g_cc.pos = sig_pos;
+        g_cc.line = sig_line;
+        next_tok();
+        compile_func_body(fn_idx, -1, 0, 0, base_t);
         return;
     }
 
@@ -1658,8 +3027,11 @@ static void parse_top_level(void) {
             next_tok();
             int neg = 0;
             if (g_cc.tok == '-') { neg = 1; next_tok(); }
-            if (g_cc.tok != TK_NUM) { cc_error("global initializer must be constant integer"); return; }
-            int64_t val = neg ? -g_cc.tok_num : g_cc.tok_num;
+            if (g_cc.tok != TK_NUM && g_cc.tok != TK_TRUE && g_cc.tok != TK_FALSE) {
+                cc_error("global initializer must be constant integer");
+                return;
+            }
+            int64_t val = (g_cc.tok == TK_TRUE) ? 1 : ((g_cc.tok == TK_FALSE) ? 0 : (neg ? -g_cc.tok_num : g_cc.tok_num));
             next_tok();
             size_t vsz = ctype_size(t);
             if (vsz <= 8) c_memcpy(&g_cc.data[off], &val, vsz);
@@ -1669,7 +3041,8 @@ static void parse_top_level(void) {
             next_tok();
             while (g_cc.tok == '*') { base_t.ptr_depth++; next_tok(); }
             if (g_cc.tok != TK_IDENT) { cc_error("expected identifier"); return; }
-            c_strcpy(name, g_cc.tok_str, sizeof(name));
+            c_strcpy(raw_name, g_cc.tok_str, sizeof(raw_name));
+            qualify_name(g_cc.cur_ns, raw_name, name, sizeof(name));
             next_tok();
             continue;
         }
@@ -1678,9 +3051,12 @@ static void parse_top_level(void) {
     expect(';', "expected ';'");
 }
 
-static int compile_source(const char *filename, const char *src, size_t src_len, uint32_t *out_entry) {
+static int compile_source(const char *filename, const char *src, size_t src_len,
+                          uint32_t *out_entry, int cpp_mode) {
     c_memset(&g_cc, 0, sizeof(g_cc));
     g_cc.filename = filename;
+    g_cc.cpp_mode = cpp_mode;
+    g_cc.cur_class_id = -1;
     if (src_len > POSCC_MAX_SRC) {
         cc_error("source file too large");
         return -1;
@@ -1863,6 +3239,12 @@ static int64_t vm_syscall(uint8_t id, uint8_t argc) {
         case SYS_MEMCPY:
             c_memcpy((void *)(uintptr_t)a[0], (const void *)(uintptr_t)a[1], (size_t)a[2]);
             return a[0];
+        case SYS_PRINT_INT:
+            print_int(a[0]);
+            return 0;
+        case SYS_PRINT_BOOL:
+            app_print(a[0] ? "true" : "false");
+            return 0;
         default: return 0;
     }
 }
@@ -2107,10 +3489,20 @@ static int vm_run(const uint8_t *code, uint32_t code_len,
 
 static uint8_t g_pbin_buf[sizeof(pbin_hdr_t) + POSCC_MAX_CODE + POSCC_MAX_DATA];
 
-int poscc_compile_file(const char *src_path, const char *out_path) {
+static int has_cpp_ext(const char *path) {
+    if (!path) return 0;
+    size_t n = c_strlen(path);
+    if (n >= 4 && c_strcmp(path + n - 4, ".cpp") == 0) return 1;
+    if (n >= 4 && c_strcmp(path + n - 4, ".cxx") == 0) return 1;
+    if (n >= 3 && c_strcmp(path + n - 3, ".cc") == 0) return 1;
+    if (n >= 2 && c_strcmp(path + n - 2, ".C") == 0) return 1;
+    return 0;
+}
+
+static int compile_file_mode(const char *src_path, const char *out_path, int cpp_mode) {
     if (!src_path || !out_path) return -1;
     if (!app_fs_exists(src_path) || app_fs_is_dir(src_path)) {
-        app_print("cc: file not found: ");
+        app_print(cpp_mode ? "c++: file not found: " : "cc: file not found: ");
         app_print(src_path ? src_path : "");
         app_putc('\n');
         return -1;
@@ -2130,7 +3522,7 @@ int poscc_compile_file(const char *src_path, const char *out_path) {
     src_buf[rd] = '\0';
 
     uint32_t entry_off = 0;
-    if (compile_source(src_path, src_buf, (size_t)rd, &entry_off) != 0) return -1;
+    if (compile_source(src_path, src_buf, (size_t)rd, &entry_off, cpp_mode) != 0) return -1;
 
     pbin_hdr_t hdr;
     hdr.magic     = PBIN_MAGIC;
@@ -2153,6 +3545,14 @@ int poscc_compile_file(const char *src_path, const char *out_path) {
         return -1;
     }
     return 0;
+}
+
+int poscc_compile_file(const char *src_path, const char *out_path) {
+    return compile_file_mode(src_path, out_path, has_cpp_ext(src_path));
+}
+
+int poscxx_compile_file(const char *src_path, const char *out_path) {
+    return compile_file_mode(src_path, out_path, 1);
 }
 
 int poscc_is_pbin(const char *path) {
@@ -2188,9 +3588,9 @@ int poscc_exec_file(const char *pbin_path, int argc, char **argv) {
     return vm_run(code, hdr.code_size, data, hdr.data_size, hdr.entry_off, argc, argv);
 }
 
-int poscc_compile_and_run(const char *src_path, int argc, char **argv) {
+static int compile_and_run_mode(const char *src_path, int argc, char **argv, int cpp_mode) {
     if (!src_path || !app_fs_exists(src_path) || app_fs_is_dir(src_path)) {
-        app_print("cc: file not found\n");
+        app_print(cpp_mode ? "c++: file not found\n" : "cc: file not found\n");
         return -1;
     }
     long sz = app_fs_size(src_path);
@@ -2204,6 +3604,14 @@ int poscc_compile_and_run(const char *src_path, int argc, char **argv) {
     src_buf[rd] = '\0';
 
     uint32_t entry_off = 0;
-    if (compile_source(src_path, src_buf, (size_t)rd, &entry_off) != 0) return -1;
+    if (compile_source(src_path, src_buf, (size_t)rd, &entry_off, cpp_mode) != 0) return -1;
     return vm_run(g_cc.code, g_cc.code_len, g_cc.data, g_cc.data_len, entry_off, argc, argv);
+}
+
+int poscc_compile_and_run(const char *src_path, int argc, char **argv) {
+    return compile_and_run_mode(src_path, argc, argv, has_cpp_ext(src_path));
+}
+
+int poscxx_compile_and_run(const char *src_path, int argc, char **argv) {
+    return compile_and_run_mode(src_path, argc, argv, 1);
 }

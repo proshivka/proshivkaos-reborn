@@ -45,6 +45,7 @@ void hal_console_reset_color(void);
  * понимает любой терминал на другом конце провода. */
 void hal_console_clear(void);
 void hal_console_goto(int row, int col);
+void hal_console_get_size(int *rows, int *cols);
 
 enum {
     HAL_COLOR_BLACK = 0,  HAL_COLOR_BLUE = 1,       HAL_COLOR_GREEN = 2,

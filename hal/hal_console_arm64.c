@@ -92,6 +92,11 @@ void hal_console_goto(int row, int col) {
     hal_console_putc('H');
 }
 
+void hal_console_get_size(int *rows, int *cols) {
+    if (rows) *rows = 25;
+    if (cols) *cols = 80;
+}
+
 void hal_console_write(const char *s) {
     if (g_capture_fn) {
         while (*s) g_capture_fn(*s++, g_capture_ctx);

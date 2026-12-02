@@ -283,7 +283,8 @@ ifeq ($(ARCH),x86)
       arch/x86/ata_pio.c \
       arch/x86/pci.c arch/x86/net_rtl8139.c arch/x86/entropy.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
-      net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
+      net/netcmd.c net/tls.c net/http.c net/git.c \
+      net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
 	  shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM := boot/boot.asm
 
@@ -315,7 +316,8 @@ else ifeq ($(ARCH),x86_64)
       arch/x86/font8x16_data.c arch/x86/keyboard.c \
       arch/x86/net_rtl8139.c arch/x86/entropy.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
-      net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
+      net/netcmd.c net/tls.c net/http.c net/git.c \
+      net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
       shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM :=
 
@@ -352,7 +354,8 @@ else
       kernel/kernel.c kernel/panic.c \
       hal/hal_console_arm64.c apps/app_runtime_console.c hal/hal_net_stub.c hal/hal_entropy_stub.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c \
-      net/netcmd.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
+      net/netcmd.c net/tls.c net/http.c net/git.c \
+      net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c \
       shell/shell.c shell/shell_netcmd.c shell/lineedit.c apps/editor.c apps/pkg_net.c
   TEXT_ASM :=
 
@@ -407,7 +410,7 @@ GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     kernel/kernel_gui.c kernel/panic_gui.c \
     gui/window.c gui/wallpaper.c \
     gui/wallpaper_320x200.c gui/wallpaper_640x480.c gui/wallpaper_800x600.c \
-    gui/cursor.c gui/gconsole.c gui/png.c gui/gif.c \
+    gui/cursor.c gui/gconsole.c gui/png.c gui/gif.c apps/editor.c \
     gui/terminal_app.c gui/settings_app.c gui/files_app.c gui/image_app.c gui/wm.c
 
 # Сеть в окне терминала (только x86): драйвер карты, стек и сетевые команды.
@@ -416,6 +419,7 @@ GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
 ifneq ($(filter x86 x86_64,$(ARCH)),)
   GUI_SOURCES += arch/x86/net_rtl8139.c \
       net/netcore.c net/udp.c net/dhcp.c net/dns.c net/tcp.c net/ping.c net/netcmd.c \
+      net/tls.c net/http.c net/git.c \
       net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c net/ssh/ssh.c arch/x86/entropy.c \
       gui/terminal_net.c apps/pkg_net.c
 endif
@@ -428,7 +432,7 @@ TOUCH_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     $(ARCH_GFX_SOURCES) $(ARCH_INPUT_SOURCES) \
     apps/app_runtime_gfx.c \
     kernel/kernel_touch.c kernel/panic_gui.c \
-    gui/window.c gui/cursor.c gui/gconsole.c gui/terminal_app.c \
+    gui/window.c gui/cursor.c gui/gconsole.c gui/terminal_app.c apps/editor.c \
     gui/png.c gui/gif.c \
     gui/touch/touch_theme.c \
     gui/touch/osk.c \
@@ -959,6 +963,13 @@ test-pkg:
 	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
 	    -o build/pkg_test
 	./build/pkg_test
+
+test-tls:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Inet -Inet/ssh \
+	    tools/tls_test.c net/tls.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c \
+	    -o build/tls_test
+	./build/tls_test
 
 pkg-server:
 	python3 tools/pkg_server.py

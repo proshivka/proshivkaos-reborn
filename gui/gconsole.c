@@ -66,6 +66,14 @@ int gconsole_cols(const gconsole_t *gc) {
     return cols < 1 ? 1 : cols;
 }
 
+int gconsole_rows(const gconsole_t *gc) {
+    int cx, cy, cw, ch;
+    content_rect(gc, &cx, &cy, &cw, &ch);
+    int scale = (gc->scale < 1) ? 1 : gc->scale;
+    int rows = ch / (FONT_H * scale);
+    return rows < 1 ? 1 : rows;
+}
+
 void gconsole_invalidate(gconsole_t *gc) { gc->shadow_valid = 0; }
 int  gconsole_is_valid(const gconsole_t *gc) { return gc->shadow_valid; }
 
