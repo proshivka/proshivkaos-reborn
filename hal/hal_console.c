@@ -68,3 +68,8 @@ void hal_console_clear(void) {
 void hal_console_goto(int row, int col) {
     vga_set_cursor(row, col);
 }
+
+void hal_console_get_size(int *rows, int *cols) {
+    if (rows) *rows = 25;
+    if (cols) *cols = 80;
+}

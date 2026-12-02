@@ -39,19 +39,21 @@ int app_main_args(int argc, char **argv) {
 - **Система**: `app_api_version`, `app_yield`, `app_os_version`, `app_arch_name`, `app_cpu_name`, `app_board_name`.
 - **Графика и ввод** (доступны в профилях `gui` и `touch`, в `text` `app_gfx_available()` возвращает `0`): `app_gfx_available`, `app_gfx_width`, `app_gfx_height`, `app_gfx_clear`, `app_gfx_put_pixel`, `app_gfx_fill_rect`, `app_gfx_draw_rect`, `app_gfx_draw_string`, `app_gfx_present`, `app_input_poll` (`pos_input_event_t`, `POS_EV_*`).
 
-## Встроенный компилятор C (`cc`)
+## Встроенный компилятор C/C++ (`cc`, `c++`)
 
-Внутри proshivkaOS доступен встроенный компилятор подмножества C (`apps/poscc.c`), который компилирует `.c`-файлы из RamFS в архитектурно-независимый байткод `.pbin` и исполняет их поверх `pos_api_t`:
+Внутри proshivkaOS доступен встроенный компилятор подмножества C и C++ (`apps/poscc.c`), который компилирует `.c` и `.cpp`/`.cc`/`.cxx`-файлы из RamFS в архитектурно-независимый байткод `.pbin` и исполняет их поверх `pos_api_t`:
 
 ```sh
-cc prog.c               # скомпилировать prog.c -> prog.pbin
-cc prog.c -o my.pbin    # указать имя выходного файла
-cc -r prog.c [args...]  # скомпилировать и сразу выполнить в памяти
-run prog.pbin [args...] # выполнить скомпилированный .pbin
-prog.pbin [args...]     # прямой запуск .pbin по имени файла
+cc prog.c                # скомпилировать prog.c -> prog.pbin
+cc prog.c -o my.pbin     # указать имя выходного файла
+cc -r prog.c [args...]   # скомпилировать и сразу выполнить в памяти
+c++ prog.cpp             # скомпилировать C++ (также cxx, g++) -> prog.pbin
+c++ -r prog.cpp [args..] # скомпилировать и сразу выполнить C++-программу
+run prog.pbin [args...]  # выполнить скомпилированный .pbin
+prog.pbin [args...]      # прямой запуск .pbin по имени файла
 ```
 
-Поддерживаются функции (включая рекурсию), `main(int argc, char **argv)` / `app_main()`, глобальные и локальные переменные, массивы, указатели, `if/else`, `while`, `for`, `break`, `continue`, `sizeof`, `#define`, `#include "app_api.h"`, все функции `app_*`, константы `POS_*`, а также базовые `strlen`, `strcmp`, `strcpy`, `memset`, `memcpy`.
+Поддерживаются функции (включая рекурсию и перегрузку в C++), `main(int argc, char **argv)` / `app_main()`, глобальные и локальные переменные, массивы, указатели, ссылки (`T&`), `class` / `struct` (поля, методы, `this`, конструкторы, деструкторы, одиночное наследование, `public`/`private`/`protected`), `new` / `delete` / `new[]` / `delete[]`, `namespace`, `using namespace std`, `std::cout << ... << std::endl`, `bool` (`true`/`false`), `nullptr`, `auto`, `static_cast`, `if/else`, `while`, `for`, `break`, `continue`, `sizeof`, `#define`, `#include`, все функции `app_*`, константы `POS_*`, а также базовые `strlen`, `strcmp`, `strcpy`, `memset`, `memcpy`.
 
 ## Проверка на хосте
 

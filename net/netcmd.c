@@ -10,6 +10,9 @@
 #include "tcp.h"
 #include "ping.h"
 #include "ssh.h"
+#include "http.h"
+#include "git.h"
+#include "ramfs.h"
 #include "entropy.h"
 #include "netcmd.h"
 
@@ -315,6 +318,118 @@ static void cmd_http(const net_out_t *o, int argc, char *argv[]) {
     say(o, &s);
 }
 
+/* ---------------- https & wget ---------------- */
+
+typedef struct {
+    const net_out_t *o;
+    unsigned         shown;
+} https_print_ctx_t;
+
+static int https_print_cb(void *ctx, const uint8_t *data, size_t len) {
+    https_print_ctx_t *p = (https_print_ctx_t *)ctx;
+    for (size_t i = 0; i < len && p->shown < HTTP_SHOW_MAX; i++) {
+        char c = (char)data[i];
+        if (c == '\r') continue;
+        p->o->putc(p->o->ctx, (c == '\n' || (c >= 32 && c < 127)) ? c : '.');
+        p->shown++;
+    }
+    if (p->o->flush) p->o->flush(p->o->ctx);
+    return 0;
+}
+
+static void cmd_https(const net_out_t *o, int argc, char *argv[]) {
+    if (argc < 2) { fail(o, "usage: https <host|url> [path]"); return; }
+    char url[320];
+    size_t ul = 0;
+    url[0] = '\0';
+    if (str_len(argv[1]) >= 8 && argv[1][0] == 'h' && argv[1][4] == 's') {
+        req_add(url, &ul, sizeof url, argv[1]);
+    } else {
+        req_add(url, &ul, sizeof url, "https://");
+        req_add(url, &ul, sizeof url, argv[1]);
+        if (argc > 2) req_add(url, &ul, sizeof url, argv[2]);
+    }
+
+    if (o->lead_nl) o->putc(o->ctx, '\n');
+    https_print_ctx_t pctx = { o, 0 };
+    http_resp_t resp;
+    int r = http_request("GET", url, 0, 0, 0, &resp, https_print_cb, &pctx, 0, 0);
+    if (!o->lead_nl) o->putc(o->ctx, '\n');
+
+    if (r == HTTP_ERR_ABORT || net_aborted()) { was_interrupted(o); return; }
+    if (r != HTTP_OK) { fail(o, http_strerror(r)); return; }
+
+    sb_t s; sb_init(&s);
+    sb_str(&s, "--- HTTP "); sb_dec(&s, (unsigned)resp.status_code);
+    sb_str(&s, ", received "); sb_dec(&s, (unsigned)resp.total_len); sb_str(&s, " bytes");
+    if (resp.total_len > pctx.shown) sb_str(&s, " (first 2000 shown)");
+    say(o, &s);
+}
+
+static void cmd_wget(const net_out_t *o, int argc, char *argv[]) {
+    if (argc < 2) { fail(o, "usage: wget <url> [-O file]"); return; }
+    const char *url = argv[1];
+    char out_path[RAMFS_MAX_PATH_LEN];
+    out_path[0] = '\0';
+
+    for (int i = 2; i < argc - 1; i++) {
+        if (str_eq(argv[i], "-O")) {
+            const char *dst = argv[i + 1];
+            size_t dl = 0;
+            if (dst[0] != '/') req_add(out_path, &dl, sizeof out_path, "/");
+            req_add(out_path, &dl, sizeof out_path, dst);
+            break;
+        }
+    }
+    if (!out_path[0]) {
+        http_url_t u;
+        if (http_parse_url(url, &u) != HTTP_OK) { fail(o, "wget: invalid URL"); return; }
+        const char *last = u.path, *p = u.path;
+        while (*p) { if (*p == '/' && p[1]) last = p + 1; p++; }
+        if (!*last || *last == '/') last = "index.html";
+        size_t dl = 0;
+        req_add(out_path, &dl, sizeof out_path, "/");
+        for (size_t i = 0; last[i] && last[i] != '?' && dl < sizeof out_path - 1; i++) {
+            out_path[dl++] = last[i];
+        }
+        out_path[dl] = '\0';
+    }
+
+    uint8_t *buf = (uint8_t *)hal_mem_alloc(65536);
+    if (!buf) { fail(o, "wget: out of memory"); return; }
+
+    sb_t s; sb_init(&s);
+    sb_str(&s, "wget: downloading "); sb_str(&s, url);
+    say(o, &s);
+
+    http_resp_t resp;
+    int r = http_request("GET", url, 0, 0, 0, &resp, 0, 0, buf, 65536);
+    if (r == HTTP_ERR_ABORT || net_aborted()) {
+        hal_mem_free(buf);
+        was_interrupted(o);
+        return;
+    }
+    if (r != HTTP_OK) {
+        hal_mem_free(buf);
+        fail(o, http_strerror(r));
+        return;
+    }
+
+    size_t save_len = resp.total_len < 65536 ? resp.total_len : 65536;
+    ramfs_touch(out_path);
+    int wr = ramfs_write(out_path, (const char *)buf, save_len);
+    hal_mem_free(buf);
+    if (wr != 0) {
+        fail(o, "wget: failed to write file in RamFS");
+        return;
+    }
+
+    sb_init(&s);
+    sb_str(&s, "wget: saved "); sb_dec(&s, (unsigned)save_len);
+    sb_str(&s, " bytes -> "); sb_str(&s, out_path);
+    say(o, &s);
+}
+
 
 /* ---------------- ssh ---------------- */
 
@@ -538,7 +653,7 @@ static void cmd_ssh(const net_out_t *o, int argc, char *argv[]) {
 /* ---------------- таблица и вход ---------------- */
 
 static const char *const NAMES[] = {
-    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "ssh"
+    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh"
 };
 
 size_t netcmd_count(void) { return sizeof NAMES / sizeof NAMES[0]; }
@@ -562,6 +677,9 @@ int netcmd_exec(const net_out_t *o, int argc, char *argv[]) {
     else if (str_eq(c, "udpsend"))  cmd_udpsend(o, argc, argv);
     else if (str_eq(c, "nslookup")) cmd_nslookup(o, argc, argv);
     else if (str_eq(c, "http"))     cmd_http(o, argc, argv);
+    else if (str_eq(c, "https"))    cmd_https(o, argc, argv);
+    else if (str_eq(c, "wget"))     cmd_wget(o, argc, argv);
+    else if (str_eq(c, "git"))      git_cmd(o, argc, argv);
     else if (str_eq(c, "ssh"))      cmd_ssh(o, argc, argv);
     return 1;
 }

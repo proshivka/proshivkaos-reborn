@@ -5,6 +5,64 @@
 #include "app_registry.h"
 #include "poscc.h"
 #include "pkg.h"
+#include "editor.h"
+
+static void term_ed_get_size(void *ctx, int *r, int *c) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    int rows = gconsole_rows(&app->console);
+    int cols = gconsole_cols(&app->console);
+    if (rows > GC_MAX_LINES) rows = GC_MAX_LINES;
+    if (cols > GC_MAX_LINE_LEN) cols = GC_MAX_LINE_LEN;
+    *r = rows;
+    *c = cols;
+}
+static void term_ed_begin(void *ctx) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    gconsole_clear(&app->console);
+}
+static void term_ed_goto(void *ctx, int row, int col) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    if (col == 0 && row > 0) gconsole_putc(&app->console, '\n');
+}
+static void term_ed_color(void *ctx, uint8_t fg, uint8_t bg) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    (void)bg;
+    uint8_t c = app->console.fg;
+    if (fg == HAL_COLOR_DARK_GREY) c = GFX_DARK_GREY;
+    else if (fg == HAL_COLOR_BLUE) c = GFX_LIGHT_BLUE;
+    else if (fg == HAL_COLOR_BLACK) c = GFX_YELLOW;
+    gconsole_set_ink(&app->console, c);
+}
+static void term_ed_reset(void *ctx) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    gconsole_set_ink(&app->console, app->console.fg);
+}
+static void term_ed_putc(void *ctx, char ch) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    gconsole_putc(&app->console, ch);
+}
+static void term_ed_end(void *ctx, int cur_r, int cur_c) {
+    terminal_app_t *app = (terminal_app_t *)ctx;
+    gconsole_t *gc = &app->console;
+    if (cur_r >= 0 && cur_r < gc->line_count && cur_c >= 0 && cur_c < GC_MAX_LINE_LEN) {
+        if (cur_c >= gc->line_len[cur_r]) {
+            gc->lines[cur_r][cur_c] = '_';
+            gc->color[cur_r][cur_c] = GFX_LIGHT_CYAN;
+            if (cur_c + 1 <= GC_MAX_LINE_LEN) gc->line_len[cur_r] = cur_c + 1;
+        } else {
+            if (gc->lines[cur_r][cur_c] == ' ') gc->lines[cur_r][cur_c] = '_';
+            gc->color[cur_r][cur_c] = GFX_LIGHT_CYAN;
+        }
+    }
+}
+
+static void term_ed_render(terminal_app_t *app) {
+    editor_io_t io = {
+        term_ed_get_size, term_ed_begin, term_ed_goto,
+        term_ed_color, term_ed_reset, term_ed_putc, term_ed_end, app
+    };
+    editor_render(&io);
+}
 
 static int str_eq(const char *a, const char *b) {
     while (*a && *b) { if (*a != *b) return 0; a++; b++; }
@@ -266,7 +324,15 @@ static void make_pbin_path(const char *src_path, char *out, size_t max) {
     size_t len = 0;
     while (src_path[len] && len < max - 6) { out[len] = src_path[len]; len++; }
     out[len] = '\0';
-    if (len >= 2 && out[len - 2] == '.' && out[len - 1] == 'c') len -= 2;
+    if (len >= 4 && out[len - 4] == '.' && out[len - 3] == 'c' &&
+        ((out[len - 2] == 'p' && out[len - 1] == 'p') ||
+         (out[len - 2] == 'x' && out[len - 1] == 'x'))) {
+        len -= 4;
+    } else if (len >= 3 && out[len - 3] == '.' && out[len - 2] == 'c' && out[len - 1] == 'c') {
+        len -= 3;
+    } else if (len >= 2 && out[len - 2] == '.' && (out[len - 1] == 'c' || out[len - 1] == 'C')) {
+        len -= 2;
+    }
     const char *ext = ".pbin";
     for (size_t i = 0; ext[i] && len < max - 1; i++) out[len++] = ext[i];
     out[len] = '\0';
@@ -377,11 +443,10 @@ static void exec_command(terminal_app_t *app, char *line) {
     } else if (str_eq(argv[0], "edit")) {
         if (argc < 2) { print_error(app, "использование: edit <файл>"); return; }
         resolve_path(app, argv[1], path, sizeof(path));
-        ramfs_touch(path);
-        str_copy(app->edit_filename, path, sizeof(app->edit_filename));
-        app->edit_total = 0;
         app->in_edit_mode = 1;
-        gconsole_write(&app->console, "\n-- режим правки, строка '.' = сохранить --");
+        editor_open(path);
+        term_ed_render(app);
+        return;
 
     } else if (str_eq(argv[0], "clear")) {
         gconsole_clear(&app->console);
@@ -485,18 +550,25 @@ static void exec_command(terminal_app_t *app, char *line) {
             }
         }
 
-    } else if (str_eq(argv[0], "cc")) {
+    } else if (str_eq(argv[0], "cc") || str_eq(argv[0], "c++") ||
+               str_eq(argv[0], "cxx") || str_eq(argv[0], "g++")) {
+        int cpp_mode = !str_eq(argv[0], "cc");
         if (argc < 2) {
-            print_error(app, "использование: cc <file.c> [-o out.pbin] | cc -r <file.c>");
+            print_error(app, cpp_mode
+                ? "использование: c++ <file.cpp> [-o out.pbin] | c++ -r <file.cpp>"
+                : "использование: cc <file.c> [-o out.pbin] | cc -r <file.c>");
         } else if (str_eq(argv[1], "-r")) {
             if (argc < 3) {
-                print_error(app, "использование: cc -r <file.c> [args...]");
+                print_error(app, cpp_mode
+                    ? "использование: c++ -r <file.cpp> [args...]"
+                    : "использование: cc -r <file.c> [args...]");
             } else {
                 resolve_path(app, argv[2], path, sizeof(path));
                 pos_console_ops_t prev;
                 term_bind_console(app, &prev);
                 gconsole_putc(&app->console, '\n');
-                poscc_compile_and_run(path, argc - 2, &argv[2]);
+                if (cpp_mode) poscxx_compile_and_run(path, argc - 2, &argv[2]);
+                else          poscc_compile_and_run(path, argc - 2, &argv[2]);
                 term_unbind_console(&prev);
             }
         } else {
@@ -510,7 +582,9 @@ static void exec_command(terminal_app_t *app, char *line) {
             pos_console_ops_t prev;
             term_bind_console(app, &prev);
             gconsole_putc(&app->console, '\n');
-            if (poscc_compile_file(path, out_path) == 0) {
+            int rc = cpp_mode ? poscxx_compile_file(path, out_path)
+                              : poscc_compile_file(path, out_path);
+            if (rc == 0) {
                 gconsole_write(&app->console, "собрано: ");
                 gconsole_write(&app->console, out_path);
             }
@@ -667,10 +741,10 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
 
 static const char *const TERM_CMDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "clear",
-    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "pkg", "run", "help",
-    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "ssh",
+    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "c++", "cxx", "g++", "pkg", "run", "help",
+    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
-#define TERM_LOCAL_CMD_COUNT 21
+#define TERM_LOCAL_CMD_COUNT 24
 #define TERM_ALL_CMD_COUNT   (sizeof(TERM_CMDS) / sizeof(TERM_CMDS[0]))
 
 static const char *const TERM_FILE_CMDS[] = { "ls", "cd", "cat", "edit", "touch", "mkdir" };
@@ -791,8 +865,22 @@ void terminal_app_handle_char(terminal_app_t *app, char c) {
 }
 
 void terminal_app_handle_key(terminal_app_t *app, int key) {
+    if (key < 0) return;
+
+    if (app->in_edit_mode) {
+        if (!editor_handle_key(key)) {
+            app->in_edit_mode = 0;
+            app->line_len = 0;
+            gconsole_clear(&app->console);
+            print_prompt(app);
+        } else {
+            term_ed_render(app);
+        }
+        return;
+    }
+
     /* Коды HAL_KEY_* лежат в 0x100..0x10F и символами не являются. */
-    if (key < 0 || (key >= 0x100 && key < 0x110)) return;
+    if (key >= 0x100 && key < 0x110) return;
     uint32_t cp = (uint32_t)key;
 
     /* Идёт команда: ввод не принимаем, только Ctrl+C (код 3) её прерывает. */

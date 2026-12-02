@@ -642,7 +642,27 @@ static void cmd_ping(int argc, char *argv[]) {
     put_dec((unsigned)ok); hal_console_write("/4 получено\n");
 }
 
-/* Полноэкранный редактор (apps/editor.c) — binды в стиле micro:
+static void ed_hal_get_size(void *ctx, int *r, int *c) { (void)ctx; hal_console_get_size(r, c); }
+static void ed_hal_goto(void *ctx, int r, int c) { (void)ctx; hal_console_goto(r, c); }
+static void ed_hal_color(void *ctx, uint8_t fg, uint8_t bg) { (void)ctx; hal_console_set_color(fg, bg); }
+static void ed_hal_reset(void *ctx) { (void)ctx; hal_console_reset_color(); }
+static void ed_hal_putc(void *ctx, char c) { (void)ctx; hal_console_putc(c); }
+
+void editor_run(const char *path) {
+    editor_io_t io = {
+        ed_hal_get_size, 0, ed_hal_goto, ed_hal_color, ed_hal_reset, ed_hal_putc, 0, 0
+    };
+    editor_open(path);
+    for (;;) {
+        editor_render(&io);
+        int c;
+        do { c = hal_console_getc(); } while (c < 0);
+        if (!editor_handle_key(c)) break;
+    }
+    hal_console_clear();
+}
+
+/* Полноэкранный редактор (apps/editor.c) — бинды в стиле micro:
  * Ctrl+S sohranit, Ctrl+Q vyhod, Ctrl+F poisk. Файл создаётся при
  * отсутствии автоматически внутри editor_run() при первом сохранении. */
 static void cmd_edit(int argc, char *argv[]) {
@@ -681,25 +701,48 @@ static void make_pbin_path(const char *src_path, char *out, size_t max) {
     size_t len = 0;
     while (src_path[len] && len < max - 6) { out[len] = src_path[len]; len++; }
     out[len] = '\0';
-    if (len >= 2 && out[len - 2] == '.' && out[len - 1] == 'c') len -= 2;
+    if (len >= 4 && out[len - 4] == '.' && out[len - 3] == 'c' &&
+        ((out[len - 2] == 'p' && out[len - 1] == 'p') ||
+         (out[len - 2] == 'x' && out[len - 1] == 'x'))) {
+        len -= 4;
+    } else if (len >= 3 && out[len - 3] == '.' && out[len - 2] == 'c' && out[len - 1] == 'c') {
+        len -= 3;
+    } else if (len >= 2 && out[len - 2] == '.' && (out[len - 1] == 'c' || out[len - 1] == 'C')) {
+        len -= 2;
+    }
     const char *ext = ".pbin";
     for (size_t i = 0; ext[i] && len < max - 1; i++) out[len++] = ext[i];
     out[len] = '\0';
 }
 
-static void cmd_cc(int argc, char *argv[]) {
+static void cmd_cc_mode(int argc, char *argv[], int cpp_mode) {
+    const char *cmd = cpp_mode ? "c++" : "cc";
+    const char *fext = cpp_mode ? "file.cpp" : "file.c";
     if (argc < 2) {
-        hal_console_write("использование: cc <file.c> [-o out.pbin] | cc -r <file.c> [args...]\n");
+        hal_console_write("использование: ");
+        hal_console_write(cmd);
+        hal_console_write(" <");
+        hal_console_write(fext);
+        hal_console_write("> [-o out.pbin] | ");
+        hal_console_write(cmd);
+        hal_console_write(" -r <");
+        hal_console_write(fext);
+        hal_console_write("> [args...]\n");
         return;
     }
     if (str_eq(argv[1], "-r")) {
         if (argc < 3) {
-            hal_console_write("использование: cc -r <file.c> [args...]\n");
+            hal_console_write("использование: ");
+            hal_console_write(cmd);
+            hal_console_write(" -r <");
+            hal_console_write(fext);
+            hal_console_write("> [args...]\n");
             return;
         }
         char src_path[RAMFS_MAX_PATH_LEN];
         path_resolve(argv[2], src_path, sizeof(src_path));
-        poscc_compile_and_run(src_path, argc - 2, &argv[2]);
+        if (cpp_mode) poscxx_compile_and_run(src_path, argc - 2, &argv[2]);
+        else          poscc_compile_and_run(src_path, argc - 2, &argv[2]);
         return;
     }
     char src_path[RAMFS_MAX_PATH_LEN];
@@ -710,12 +753,17 @@ static void cmd_cc(int argc, char *argv[]) {
     } else {
         make_pbin_path(src_path, out_path, sizeof(out_path));
     }
-    if (poscc_compile_file(src_path, out_path) == 0) {
+    int rc = cpp_mode ? poscxx_compile_file(src_path, out_path)
+                      : poscc_compile_file(src_path, out_path);
+    if (rc == 0) {
         hal_console_write("собрано: ");
         hal_console_write(out_path);
         hal_console_putc('\n');
     }
 }
+
+static void cmd_cc(int argc, char *argv[])  { cmd_cc_mode(argc, argv, 0); }
+static void cmd_cxx(int argc, char *argv[]) { cmd_cc_mode(argc, argv, 1); }
 
 static int resolve_bin_pbin(const char *name, char *out, size_t max) {
     if (!name || !name[0]) return 0;
@@ -851,6 +899,7 @@ static void cmd_help(void) {
         "  fsinfo               - состояние диска (сохранение файлов)\n"
         "  apps                 - список встроенных/сторонних программ\n"
         "  cc <f.c> [-o out]    - компилятор C (или cc -r <f.c>)\n"
+        "  c++ <f.cpp> [-o out] - компилятор C++ (также cxx, g++, c++ -r)\n"
         "  pkg <cmd>            - пакетный менеджер (pkg help)\n"
         "  rx <путь>            - приём файла по UART (hex + '.')\n"
         "  run <app> [args...]  - запустить программу или .pbin\n"
@@ -862,6 +911,9 @@ static void cmd_help(void) {
         "  udpsend <ip> <p> <text> - отправить UDP\n"
         "  nslookup <name>      - узнать IP-адрес по имени (DNS)\n"
         "  http <host> [path]   - HTTP GET по порту 80\n"
+        "  https <host|url> [p] - HTTPS GET (TLS 1.3)\n"
+        "  wget <url> [-O f]    - скачать файл по HTTP/HTTPS в RamFS\n"
+        "  git <clone|init|status|log> - Git-клиент (HTTPS/HTTP)\n"
         "  ssh [-p port] user@host [cmd] - SSH\n"
     );
 }
@@ -882,9 +934,9 @@ static void print_prompt(void) {
  * добавил команду — добавь её имя сюда. */
 static const char *const COMMANDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "neofetch", "df", "fsinfo",
-    "apps", "cc", "pkg", "rx", "run", "help",
+    "apps", "cc", "c++", "cxx", "g++", "pkg", "rx", "run", "help",
     "clear", "echo",
-    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "ssh",
+    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
 
 typedef struct {
@@ -935,6 +987,8 @@ static void exec_shell_cmd(int argc, char *argv[]) {
         else if (str_eq(argv[0], "fsinfo"))   cmd_fsinfo();
         else if (str_eq(argv[0], "apps"))     cmd_apps();
         else if (str_eq(argv[0], "cc"))       cmd_cc(argc, argv);
+        else if (str_eq(argv[0], "c++") || str_eq(argv[0], "cxx") || str_eq(argv[0], "g++"))
+                                              cmd_cxx(argc, argv);
         else if (str_eq(argv[0], "pkg"))      cmd_pkg(argc, argv);
         else if (str_eq(argv[0], "rx"))       cmd_rx(argc, argv);
         else if (str_eq(argv[0], "run"))      cmd_run(argc, argv);

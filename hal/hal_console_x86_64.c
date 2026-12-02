@@ -227,3 +227,8 @@ void hal_console_goto(int row, int col) {
     g_cur_row = row;
     g_cur_col = col;
 }
+
+void hal_console_get_size(int *rows, int *cols) {
+    if (rows) *rows = g_rows > 0 ? g_rows : 25;
+    if (cols) *cols = g_cols > 0 ? g_cols : 80;
+}
