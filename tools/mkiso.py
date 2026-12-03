@@ -115,16 +115,33 @@ def _dirent(name, ext, attr, cluster, size):
     return bytes(b)
 
 
+def _calc_fat_size(esp_dir):
+    total_bytes = 0
+    for root, dirs, files in os.walk(esp_dir):
+        total_bytes += (len(dirs) + len(files) + 2) * 128
+        for name in files:
+            sz = os.path.getsize(os.path.join(root, name))
+            total_bytes += ((sz + 2047) // 2048) * 2048
+    need = total_bytes + 2 * 1024 * 1024
+    mb = (need + 1024 * 1024 - 1) // (1024 * 1024)
+    if mb < 8:
+        mb = 8
+    if mb > 31:
+        raise ValueError('ESP contents too large for 16-bit El Torito FAT16 image (>31 MiB)')
+    return mb * 1024 * 1024
+
+
 class FatBuilder:
     def __init__(self, esp_dir):
         self.esp = esp_dir
-        self.img = bytearray(FAT_SIZE)
-        self.spc = 1
+        fat_bytes = _calc_fat_size(esp_dir)
+        self.img = bytearray(fat_bytes)
+        self.total_sectors = fat_bytes // SECTOR
+        self.spc = 2 if self.total_sectors > 32768 else 1
         self.reserved = 1
         self.num_fats = 2
         self.root_entries = 512
         self.root_dir_sectors = self.root_entries * 32 // SECTOR
-        self.total_sectors = FAT_SIZE // SECTOR
         self._compute_geometry()
         self.fat = [0] * (self.max_clusters + 2)
         self.fat[0] = 0xFFF8

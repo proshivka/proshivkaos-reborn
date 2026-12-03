@@ -376,9 +376,11 @@ static int inflate_zlib(const uint8_t *in, size_t in_len, size_t *in_consumed,
 
 /* ---------------- Разбор packfile и разворачивание дерева ---------------- */
 
-#define GIT_MAX_OBJS    128
-#define GIT_OBJ_BUF_CAP 65536
-#define GIT_PACK_CAP    131072
+#define GIT_MAX_OBJS     4096
+#define GIT_OBJ_BUF_CAP  (64u * 1024u * 1024u)
+#define GIT_PACK_CAP     (64u * 1024u * 1024u)
+#define GIT_TMP_DEC_CAP  (4u * 1024u * 1024u)
+#define GIT_MAX_DELTAS   2048
 
 typedef struct {
     uint8_t  type; /* 1=commit, 2=tree, 3=blob, 4=tag */
@@ -387,6 +389,21 @@ typedef struct {
     uint32_t data_off;
     uint32_t size;
 } git_obj_t;
+
+typedef struct {
+    uint8_t  otype; /* 6=OFS_DELTA, 7=REF_DELTA */
+    size_t   obj_off;
+    size_t   z_off;
+    size_t   ofs_back;
+    uint8_t  ref_sha1[20];
+    uint8_t  resolved;
+} git_delta_t;
+
+static uint8_t     g_git_pack[GIT_PACK_CAP];
+static git_obj_t   g_git_objs[GIT_MAX_OBJS];
+static uint8_t     g_git_arena[GIT_OBJ_BUF_CAP];
+static uint8_t     g_git_tmp_dec[GIT_TMP_DEC_CAP];
+static git_delta_t g_git_deltas[GIT_MAX_DELTAS];
 
 static int apply_delta(const uint8_t *base, size_t base_len,
                        const uint8_t *delta, size_t delta_len,
@@ -458,15 +475,25 @@ static void mkdir_p(const char *path) {
     if (!ramfs_lookup(tmp)) ramfs_mkdir(tmp);
 }
 
-static void write_ramfs_file(const char *path, const uint8_t *data, size_t len) {
-    ramfs_touch(path);
-    ramfs_write(path, (const char *)data, len);
+static int write_ramfs_file(const char *path, const uint8_t *data, size_t len) {
+    if (ramfs_touch(path) != 0 && !ramfs_lookup(path)) return -1;
+    return ramfs_write(path, (const char *)data, len);
 }
 
+typedef struct {
+    int written;
+    int skipped_fs;
+    int missing_objs;
+} git_co_stats_t;
+
 static void checkout_tree(const git_obj_t *objs, int count, const uint8_t *arena,
-                          const uint8_t tree_sha1[20], const char *dir_path) {
+                          const uint8_t tree_sha1[20], const char *dir_path,
+                          git_co_stats_t *st) {
     int idx = find_obj_sha1(objs, count, tree_sha1);
-    if (idx < 0 || objs[idx].type != 2) return;
+    if (idx < 0 || objs[idx].type != 2) {
+        if (st) st->missing_objs++;
+        return;
+    }
     mkdir_p(dir_path);
 
     const uint8_t *p = &arena[objs[idx].data_off];
@@ -492,11 +519,17 @@ static void checkout_tree(const git_obj_t *objs, int count, const uint8_t *arena
         g_append(child_path, &cl, sizeof child_path, name);
 
         if (is_dir) {
-            checkout_tree(objs, count, arena, child_sha1, child_path);
+            checkout_tree(objs, count, arena, child_sha1, child_path, st);
         } else {
             int bidx = find_obj_sha1(objs, count, child_sha1);
             if (bidx >= 0 && objs[bidx].type == 3) {
-                write_ramfs_file(child_path, &arena[objs[bidx].data_off], objs[bidx].size);
+                if (write_ramfs_file(child_path, &arena[objs[bidx].data_off], objs[bidx].size) == 0) {
+                    if (st) st->written++;
+                } else {
+                    if (st) st->skipped_fs++;
+                }
+            } else {
+                if (st) st->missing_objs++;
             }
         }
     }
@@ -538,11 +571,13 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
         return;
     }
 
-    /* Разбираем pkt-line в поисках HEAD / refs/heads/main / refs/heads/master */
+    /* Разбираем pkt-line в поисках HEAD / refs/heads/... и capabilities */
     char want_hex[41];
     want_hex[0] = '\0';
     char branch[32];
     g_strcpy(branch, "main", sizeof branch);
+    int has_shallow = 0;
+    int has_ofs_delta = 0;
     size_t pos = 0;
     size_t rlen = resp.total_len < 8192 ? resp.total_len : 8192;
     while (pos + 4 <= rlen) {
@@ -561,15 +596,44 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
 
         if (pay[0] == '#') continue;
         if (pay_len >= 42 && pay[40] == ' ') {
+            /* Проверяем capabilities после '\0' в первой строке */
+            for (size_t ci = 41; ci < pay_len; ci++) {
+                if (pay[ci] == '\0') {
+                    const char *caps = &pay[ci + 1];
+                    size_t clen = pay_len - (ci + 1);
+                    for (size_t k = 0; k < clen; k++) {
+                        if (k + 7 <= clen && g_strncmp(&caps[k], "shallow", 7) == 0 &&
+                            (k == 0 || caps[k - 1] == ' ') &&
+                            (k + 7 == clen || caps[k + 7] == ' ' || caps[k + 7] == '\n'))
+                            has_shallow = 1;
+                        if (k + 9 <= clen && g_strncmp(&caps[k], "ofs-delta", 9) == 0 &&
+                            (k == 0 || caps[k - 1] == ' ') &&
+                            (k + 9 == clen || caps[k + 9] == ' ' || caps[k + 9] == '\n'))
+                            has_ofs_delta = 1;
+                    }
+                    break;
+                }
+            }
+
             const char *ref = &pay[41];
-            if (!want_hex[0] && g_strncmp(ref, "HEAD", 4) == 0) {
+            if (!want_hex[0] && g_strncmp(ref, "HEAD", 4) == 0 &&
+                (pay_len == 45 || ref[4] == '\0' || ref[4] == '\n')) {
                 g_memcpy(want_hex, pay, 40); want_hex[40] = '\0';
-            } else if (g_strncmp(ref, "refs/heads/main", 15) == 0) {
-                g_memcpy(want_hex, pay, 40); want_hex[40] = '\0';
-                g_strcpy(branch, "main", sizeof branch);
-            } else if (!want_hex[0] && g_strncmp(ref, "refs/heads/master", 17) == 0) {
-                g_memcpy(want_hex, pay, 40); want_hex[40] = '\0';
-                g_strcpy(branch, "master", sizeof branch);
+            } else if (g_strncmp(ref, "refs/heads/", 11) == 0) {
+                if (!want_hex[0]) {
+                    if (g_strncmp(ref + 11, "main", 4) == 0 || g_strncmp(ref + 11, "master", 6) == 0) {
+                        g_memcpy(want_hex, pay, 40); want_hex[40] = '\0';
+                    }
+                }
+                if (want_hex[0] && g_strncmp(pay, want_hex, 40) == 0) {
+                    size_t bi = 0;
+                    const char *bn = ref + 11;
+                    while (bn[bi] && bn[bi] != '\n' && bn[bi] != '\0' && bi + 1 < sizeof branch) {
+                        branch[bi] = bn[bi];
+                        bi++;
+                    }
+                    branch[bi] = '\0';
+                }
             }
         }
     }
@@ -587,56 +651,70 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
     if (ul > 0 && up_url[ul - 1] == '/') up_url[--ul] = '\0';
     g_append(up_url, &ul, sizeof up_url, "/git-upload-pack");
 
-    char req_body[96];
+    char req_body[128];
     size_t bl = 0;
     req_body[0] = '\0';
-    g_append(req_body, &bl, sizeof req_body, "0032want ");
-    g_append(req_body, &bl, sizeof req_body, want_hex);
-    g_append(req_body, &bl, sizeof req_body, "\n00000009done\n");
+    if (has_ofs_delta) {
+        g_append(req_body, &bl, sizeof req_body, "003cwant ");
+        g_append(req_body, &bl, sizeof req_body, want_hex);
+        g_append(req_body, &bl, sizeof req_body, " ofs-delta\n");
+    } else {
+        g_append(req_body, &bl, sizeof req_body, "0032want ");
+        g_append(req_body, &bl, sizeof req_body, want_hex);
+        g_append(req_body, &bl, sizeof req_body, "\n");
+    }
+    if (has_shallow)
+        g_append(req_body, &bl, sizeof req_body, "000ddeepen 1\n");
+    g_append(req_body, &bl, sizeof req_body, "00000009done\n");
 
-    uint8_t *pack = (uint8_t *)hal_mem_alloc(GIT_PACK_CAP);
-    if (!pack) { g_line(o, NET_STYLE_ERROR, "git: out of memory for pack"); return; }
+    uint8_t *pack = g_git_pack;
 
     g_line(o, NET_STYLE_NORMAL, "git: downloading packfile...");
     r = http_request("POST", up_url, "application/x-git-upload-pack-request",
                      (const uint8_t *)req_body, bl, &resp, 0, 0, pack, GIT_PACK_CAP);
     if (r != HTTP_OK || resp.status_code != 200) {
-        hal_mem_free(pack);
         g_line(o, NET_STYLE_ERROR, r != HTTP_OK ? http_strerror(r) : "git: upload-pack HTTP error");
         return;
     }
 
+    int pack_truncated = (resp.total_len > GIT_PACK_CAP);
     size_t plen = resp.total_len < GIT_PACK_CAP ? resp.total_len : GIT_PACK_CAP;
-    /* Ищем сигнатуру "PACK" (пропуская возможный pkt-line NAK\n) */
+    /* Ищем сигнатуру "PACK" (пропуская возможный pkt-line shallow/NAK\n) */
     size_t po = 0;
     while (po + 12 <= plen) {
         if (pack[po]=='P' && pack[po+1]=='A' && pack[po+2]=='C' && pack[po+3]=='K') break;
         po++;
     }
     if (po + 12 > plen) {
-        hal_mem_free(pack);
         g_line(o, NET_STYLE_ERROR, "git: invalid packfile header");
+        if (plen > 0) {
+            char dbg[96];
+            size_t dn = plen < sizeof(dbg) - 1 ? plen : sizeof(dbg) - 1;
+            for (size_t k = 0; k < dn; k++) {
+                uint8_t ch = pack[k];
+                dbg[k] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+            }
+            dbg[dn] = '\0';
+            g_line(o, NET_STYLE_ERROR, dbg);
+        }
         return;
     }
     uint32_t nobj = ((uint32_t)pack[po+8] << 24) | ((uint32_t)pack[po+9] << 16) |
                     ((uint32_t)pack[po+10] << 8) | pack[po+11];
     po += 12;
 
-    git_obj_t *objs = (git_obj_t *)hal_mem_alloc(sizeof(git_obj_t) * GIT_MAX_OBJS);
-    uint8_t *arena = (uint8_t *)hal_mem_alloc(GIT_OBJ_BUF_CAP);
-    uint8_t *tmp_dec = (uint8_t *)hal_mem_alloc(16384);
-    if (!objs || !arena || !tmp_dec) {
-        if (objs) hal_mem_free(objs);
-        if (arena) hal_mem_free(arena);
-        if (tmp_dec) hal_mem_free(tmp_dec);
-        hal_mem_free(pack);
-        g_line(o, NET_STYLE_ERROR, "git: out of memory");
-        return;
-    }
+    git_obj_t *objs = g_git_objs;
+    uint8_t *arena = g_git_arena;
+    uint8_t *tmp_dec = g_git_tmp_dec;
+    git_delta_t *deltas = g_git_deltas;
 
     size_t arena_used = 0;
     int obj_cnt = 0;
-    for (uint32_t i = 0; i < nobj && obj_cnt < GIT_MAX_OBJS && po < plen; i++) {
+    int delta_cnt = 0;
+    int inflate_err = 0;
+
+    /* Проход 1: распаковываем базовые объекты, а дельты сохраняем в deltas[] */
+    for (uint32_t i = 0; i < nobj && po < plen; i++) {
         size_t obj_off = po;
         uint8_t c = pack[po++];
         uint8_t otype = (uint8_t)((c >> 4) & 7);
@@ -657,47 +735,93 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
             po += 20;
         }
 
+        size_t z_off = po;
         size_t consumed = 0, dec_len = 0;
-        if (inflate_zlib(&pack[po], plen - po, &consumed, tmp_dec, 16384, &dec_len) != 0) break;
-        po += consumed;
 
         if (otype == 6 || otype == 7) {
+            if (inflate_zlib(&pack[po], plen - po, &consumed, tmp_dec, GIT_TMP_DEC_CAP, &dec_len) != 0) {
+                inflate_err = 1;
+                break;
+            }
+            po += consumed;
+            if (delta_cnt < GIT_MAX_DELTAS) {
+                git_delta_t *dl = &deltas[delta_cnt++];
+                dl->otype = otype;
+                dl->obj_off = obj_off;
+                dl->z_off = z_off;
+                dl->ofs_back = ofs_back;
+                if (otype == 7) g_memcpy(dl->ref_sha1, ref_sha1, 20);
+                dl->resolved = 0;
+            }
+        } else if (otype >= 1 && otype <= 4) {
+            size_t avail = GIT_OBJ_BUF_CAP - arena_used;
+            if (inflate_zlib(&pack[po], plen - po, &consumed, &arena[arena_used], avail, &dec_len) != 0) {
+                inflate_err = 1;
+                break;
+            }
+            po += consumed;
+            if (obj_cnt < GIT_MAX_OBJS) {
+                git_obj_t *ob = &objs[obj_cnt++];
+                ob->type = otype;
+                ob->pack_off = obj_off;
+                ob->data_off = (uint32_t)arena_used;
+                ob->size = (uint32_t)dec_len;
+                git_sha1_obj(git_type_str(ob->type), &arena[arena_used], dec_len, ob->sha1);
+                arena_used += dec_len;
+            }
+        } else {
+            if (inflate_zlib(&pack[po], plen - po, &consumed, tmp_dec, GIT_TMP_DEC_CAP, &dec_len) != 0) {
+                inflate_err = 1;
+                break;
+            }
+            po += consumed;
+        }
+    }
+
+    /* Проход 2: применяем дельты (включая цепочки и обратный порядок REF_DELTA) */
+    for (int round = 0; round < 8; round++) {
+        int progress = 0;
+        for (int i = 0; i < delta_cnt; i++) {
+            git_delta_t *dl = &deltas[i];
+            if (dl->resolved) continue;
+
             int bidx = -1;
-            if (otype == 6) {
+            if (dl->otype == 6) {
                 for (int j = 0; j < obj_cnt; j++) {
-                    if (objs[j].pack_off == obj_off - ofs_back) { bidx = j; break; }
+                    if (objs[j].pack_off == dl->obj_off - dl->ofs_back) { bidx = j; break; }
                 }
             } else {
-                bidx = find_obj_sha1(objs, obj_cnt, ref_sha1);
+                bidx = find_obj_sha1(objs, obj_cnt, dl->ref_sha1);
             }
-            if (bidx >= 0 && arena_used < GIT_OBJ_BUF_CAP) {
+            if (bidx < 0) continue;
+
+            size_t consumed = 0, dec_len = 0;
+            if (inflate_zlib(&pack[dl->z_off], plen - dl->z_off, &consumed,
+                             tmp_dec, GIT_TMP_DEC_CAP, &dec_len) != 0) {
+                dl->resolved = 1;
+                continue;
+            }
+            if (obj_cnt < GIT_MAX_OBJS && arena_used < GIT_OBJ_BUF_CAP) {
                 size_t res_len = 0;
                 if (apply_delta(&arena[objs[bidx].data_off], objs[bidx].size,
                                 tmp_dec, dec_len,
                                 &arena[arena_used], GIT_OBJ_BUF_CAP - arena_used, &res_len) == 0) {
                     git_obj_t *ob = &objs[obj_cnt++];
                     ob->type = objs[bidx].type;
-                    ob->pack_off = obj_off;
+                    ob->pack_off = dl->obj_off;
                     ob->data_off = (uint32_t)arena_used;
                     ob->size = (uint32_t)res_len;
                     git_sha1_obj(git_type_str(ob->type), &arena[arena_used], res_len, ob->sha1);
                     arena_used += res_len;
+                    dl->resolved = 1;
+                    progress = 1;
                 }
             }
-        } else if (otype >= 1 && otype <= 4) {
-            if (arena_used + dec_len <= GIT_OBJ_BUF_CAP) {
-                git_obj_t *ob = &objs[obj_cnt++];
-                ob->type = otype;
-                ob->pack_off = obj_off;
-                ob->data_off = (uint32_t)arena_used;
-                ob->size = (uint32_t)dec_len;
-                g_memcpy(&arena[arena_used], tmp_dec, dec_len);
-                git_sha1_obj(git_type_str(ob->type), &arena[arena_used], dec_len, ob->sha1);
-                arena_used += dec_len;
-            }
         }
+        if (!progress) break;
     }
 
+    git_co_stats_t st = { 0, 0, 0 };
     uint8_t head_sha1[20];
     if (parse_hex40(want_hex, head_sha1) == 0) {
         int cidx = find_obj_sha1(objs, obj_cnt, head_sha1);
@@ -706,7 +830,7 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
             if (objs[cidx].size >= 45 && g_strncmp(cbody, "tree ", 5) == 0) {
                 uint8_t tree_sha1[20];
                 if (parse_hex40(cbody + 5, tree_sha1) == 0) {
-                    checkout_tree(objs, obj_cnt, arena, tree_sha1, dir);
+                    checkout_tree(objs, obj_cnt, arena, tree_sha1, dir, &st);
                 }
             }
             /* Сохраняем метаданные .git */
@@ -730,13 +854,19 @@ static void cmd_git_clone(const net_out_t *o, const char *url, const char *opt_d
             g_append(log_txt, &ll, sizeof log_txt, want_hex);
             g_append(log_txt, &ll, sizeof log_txt, "\n");
             write_ramfs_file(gp, (const uint8_t *)log_txt, ll);
+        } else {
+            g_line(o, NET_STYLE_ERROR, "git: HEAD commit object not found in pack");
         }
     }
 
-    hal_mem_free(tmp_dec);
-    hal_mem_free(arena);
-    hal_mem_free(objs);
-    hal_mem_free(pack);
+    if (pack_truncated)
+        g_line(o, NET_STYLE_ERROR, "git: warning: packfile exceeded 64 MiB limit");
+    if (inflate_err)
+        g_line(o, NET_STYLE_ERROR, "git: warning: packfile inflate stopped early");
+    if (st.missing_objs > 0)
+        g_line(o, NET_STYLE_ERROR, "git: warning: some objects missing (limit/delta)");
+    if (st.skipped_fs > 0)
+        g_line(o, NET_STYLE_ERROR, "git: warning: some files skipped (RamFS limit/size)");
 
     char msg[128]; size_t ml = 0; msg[0] = '\0';
     g_append(msg, &ml, sizeof msg, "git: cloned into ");

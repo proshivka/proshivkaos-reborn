@@ -162,6 +162,37 @@ int ramfs_rm(const char *path) {
     return 0;
 }
 
+int ramfs_rm_force(const char *path) {
+    char norm[RAMFS_MAX_PATH_LEN];
+    normalize_path(path, norm, sizeof(norm));
+    if (str_eq(norm, "/")) return -1;
+
+    if (!find_slot(norm)) return 0;
+
+    size_t nlen = str_len(norm);
+    for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) {
+        if (!g_entries[i].used) continue;
+        const char *p = g_entries[i].path;
+        size_t plen = str_len(p);
+        int match = str_eq(p, norm);
+        if (!match && plen > nlen && p[nlen] == '/') {
+            match = 1;
+            for (size_t k = 0; k < nlen; k++) {
+                if (p[k] != norm[k]) { match = 0; break; }
+            }
+        }
+        if (match) {
+            g_entries[i].used = 0;
+            g_entries[i].is_dir = 0;
+            g_entries[i].size = 0;
+            g_entries[i].path[0] = '\0';
+            g_entries[i].name[0] = '\0';
+            ramfs_persist_save(g_entries, i);
+        }
+    }
+    return 0;
+}
+
 int ramfs_rename(const char *old_path, const char *new_path) {
     char norm_old[RAMFS_MAX_PATH_LEN];
     char norm_new[RAMFS_MAX_PATH_LEN];

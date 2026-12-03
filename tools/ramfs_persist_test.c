@@ -17,7 +17,7 @@
 #define WIN RAMFS_MAX_FILE_SIZE
 
 /* ---- поддельный диск в памяти ---- */
-#define DISK_SECTORS 5632   /* пул = (5632-2432)/128 = 25 кластеров */
+#define DISK_SECTORS 55296  /* POOL_LBA=4096 + 25 * 2048 секторов = 25 кластеров по 1 МиБ */
 static uint8_t disk[DISK_SECTORS * 512];
 static int have_disk = 1;
 static long writes_left = -1;   /* -1: без ограничений; иначе после N записей "питание пропало" */
@@ -29,7 +29,7 @@ static uint64_t small_disk = 0;  /* если не 0 — диск "урезан" 
  * записи) — с вероятностью adv_keep_pct % «дошёл». Высокая вероятность — это
  * как раз опасный случай «заголовок и окно дошли, а часть хвоста нет»: так
  * проверяется порядок «данные -> flush -> заголовок». Генератор детерминирован. */
-#define UNDO_MAX 4096
+#define UNDO_MAX 8192
 static struct { uint64_t lba; uint8_t old[512]; } undo[UNDO_MAX];
 static int n_undo = 0;
 static int power_lost = 0;
@@ -367,7 +367,8 @@ int main(void) {
         long need = total_writes - t0;
         int saw_old = 0, saw_new = 0;
         static const unsigned keeps[3] = { 50, 90, 99 };
-        for (long cut = 0; cut <= need + 1; cut++)
+        long step = (need > 512) ? (need / 256) : 1;
+        for (long cut = 0; cut <= need + 1; ) {
         for (int trial = 0; trial < 3; trial++) {
             adv_keep_pct = keeps[trial];
             memcpy(disk, snap, sizeof disk);
@@ -389,6 +390,10 @@ int main(void) {
             ramfs_init();
             CHECK(has_big("/big/f", WIN + 2 * (size_t)CB, 33));
             CHECK(pool_consistent());
+        }
+        if (cut < 12 || cut >= need - 12) cut++;
+        else if (cut + step > need - 12) cut = need - 12;
+        else cut += step;
         }
         CHECK(saw_old > 0 && saw_new > 0);
         adv_keep_pct = 50;

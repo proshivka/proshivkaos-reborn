@@ -243,10 +243,13 @@ CORE_SOURCES := \
     hal/hal_blk_stub.c \
     fs/ramfs.c \
     fs/ramfs_persist.c \
+    shell/sh.c \
     apps/app_runtime.c \
     apps/hello.c \
+    apps/installer.c \
     apps/poscc.c \
-    apps/pkg.c
+    apps/pkg.c \
+    apps/buildsys.c
 
 # --- Графика, общая для всех платформ --------------------------------------
 GFX_COMMON_SOURCES := \
@@ -304,9 +307,9 @@ else ifeq ($(ARCH),x86_64)
       arch/x86_64/serial.c \
       arch/x86_64/xhci.c \
       arch/x86_64/usb_hid.c \
+      arch/x86_64/ahci.c \
       arch/x86/rtc.c \
       arch/x86/pit.c \
-      arch/x86/ata_pio.c \
       arch/x86/pci.c \
       hal/hal_time_x86.c
 
@@ -540,7 +543,7 @@ BOOT_IMG_RAW:= $(BUILD)/proshivkaos_boot_uncompressed.img
 BOOT_IMG_SWAP:= $(BUILD)/proshivkaos_boot_swap.img
 ISO         := $(BUILD)/proshivkaos.iso
 
-.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso iso-run image bootimg help mido disk disk-reset test-fs test-api test-cc test-pkg pkg-server
+.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso touch-iso-run iso-run image bootimg help mido disk disk-reset test-fs test-api test-cc test-pkg pkg-server
 
 all: text
 
@@ -816,7 +819,7 @@ run-iso: iso
 
 else ifeq ($(ARCH),x86_64)
 
-DISK_ARGS = $(if $(DISK),-drive file=$(DISK)$(comma)format=raw$(comma)if=ide)
+DISK_ARGS = $(if $(DISK),-drive file=$(DISK)$(comma)if=none$(comma)format=raw$(comma)id=hd0 -device ide-hd$(comma)drive=hd0$(comma)bus=ide.1)
 NET ?= -netdev user,id=n0 -device rtl8139,netdev=n0
 USB_ARGS ?= -device qemu-xhci -device usb-kbd -device usb-mouse
 
@@ -893,10 +896,10 @@ touch-iso: $(TOUCH_ELF) $(LIMINE_EFI)
 	@echo "готово: $(BUILD)/proshivkaos_touch.iso"
 
 # Проверка ISO в QEMU с UEFI (OVMF) без записи на носитель.
-iso-run: iso
+iso-run: iso $(if $(DISK),disk)
 	$(QEMU) -machine q35 -m 512 \
 	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	    -cdrom $(ISO) $(USB_ARGS) -serial mon:stdio
+	    -cdrom $(ISO) $(DISK_ARGS) $(NET) $(USB_ARGS) -serial mon:stdio
 
 else
 
@@ -930,6 +933,39 @@ image-run: image $(if $(DISK),disk)
 	    -device virtio-keyboard-device \
 	    -serial mon:stdio
 
+LIMINE_AA64_EFI := third_party/limine/BOOTAA64.EFI
+$(LIMINE_AA64_EFI):
+	@mkdir -p $(dir $@)
+	curl -fsSL https://raw.githubusercontent.com/limine-bootloader/limine/v8.x-binary/BOOTAA64.EFI -o $@
+
+AA64_UEFI_CODE ?= $(firstword $(wildcard \
+    $(HOME)/.nix-profile/share/qemu/edk2-aarch64-code.fd \
+    /opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+    /usr/local/share/qemu/edk2-aarch64-code.fd \
+    /usr/share/AAVMF/AAVMF_CODE.fd \
+    /usr/share/edk2/aarch64/QEMU_EFI.fd))
+
+# Загрузочный UEFI ISO для QEMU ARM64 (и устройств с ARM64 UEFI):
+# Limine BOOTAA64.EFI грузит сырой ARM64 Image по протоколу Linux.
+touch-iso: image $(LIMINE_AA64_EFI)
+	rm -rf $(BUILD)/esp
+	mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/boot/limine
+	cp $(LIMINE_AA64_EFI) $(BUILD)/esp/EFI/BOOT/BOOTAA64.EFI
+	cp $(RAW_IMAGE) $(BUILD)/esp/boot/proshivkaos.img
+	printf 'timeout: 1\n\n/proshivkaOS NEXT (ARM64 Touch)\n    protocol: linux\n    path: boot():/boot/proshivkaos.img\n' > $(BUILD)/esp/boot/limine/limine.conf
+	python3 tools/mkiso.py $(BUILD)/esp $(BUILD)/proshivkaos_touch.iso
+	@echo "готово: $(BUILD)/proshivkaos_touch.iso"
+
+touch-iso-run: touch-iso $(if $(DISK),disk)
+	@test -n "$(AA64_UEFI_CODE)" && test -r "$(AA64_UEFI_CODE)" || { echo "Не найден ARM64 UEFI (edk2-aarch64-code.fd / AAVMF_CODE.fd). Задайте AA64_UEFI_CODE=..."; exit 1; }
+	$(QEMU) -M virt -cpu cortex-a53 -m 512 \
+	    -drive if=pflash,format=raw,readonly=on,file=$(AA64_UEFI_CODE) \
+	    -cdrom $(BUILD)/proshivkaos_touch.iso $(DISK_ARGS) \
+	    -device ramfb \
+	    -device virtio-tablet-device \
+	    -device virtio-keyboard-device \
+	    -serial mon:stdio
+
 endif
 
 # ============================================================================
@@ -951,7 +987,7 @@ test-api:
 test-cc:
 	@mkdir -p build
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Iapps \
-	    tools/poscc_test.c apps/poscc.c apps/app_runtime.c apps/hello.c \
+	    tools/poscc_test.c apps/poscc.c apps/app_runtime.c apps/hello.c apps/installer.c \
 	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
 	    -o build/poscc_test
 	./build/poscc_test
@@ -959,7 +995,7 @@ test-cc:
 test-pkg:
 	@mkdir -p build
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Iapps \
-	    tools/pkg_test.c apps/pkg.c apps/poscc.c apps/app_runtime.c apps/hello.c \
+	    tools/pkg_test.c apps/pkg.c apps/poscc.c apps/app_runtime.c apps/hello.c apps/installer.c \
 	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
 	    -o build/pkg_test
 	./build/pkg_test
@@ -970,6 +1006,21 @@ test-tls:
 	    tools/tls_test.c net/tls.c net/ssh/sha2.c net/ssh/ed25519.c net/ssh/chachapoly.c \
 	    -o build/tls_test
 	./build/tls_test
+
+test-sh:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Ishell \
+	    tools/sh_test.c shell/sh.c fs/ramfs.c fs/ramfs_persist.c hal/hal_blk_stub.c \
+	    -o build/sh_test
+	./build/sh_test
+
+test-buildsys:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs -Iapps \
+	    tools/buildsys_test.c apps/buildsys.c apps/poscc.c apps/app_runtime.c apps/hello.c apps/installer.c \
+	    fs/ramfs.c fs/ramfs_persist.c hal/hal_mem.c hal/hal_blk_stub.c \
+	    -o build/buildsys_test
+	./build/buildsys_test
 
 pkg-server:
 	python3 tools/pkg_server.py
@@ -987,6 +1038,7 @@ help:
 	@echo "  make [ARCH=...] run                 запустить текстовый профиль в QEMU"
 	@echo "  make [ARCH=...] touch-run      запустить тач-интерфейс в QEMU"
 	@echo "  make ARCH=arm64 image          сырой ARM64 Image для загрузчика"
+	@echo "  make ARCH=arm64 touch-iso      загрузочный UEFI ISO тач-режима для qemu-arm64"
 	@echo "  make ARCH=arm64 bootimg        Android boot.img для fastboot"
 	@echo "  make mido                      образ для Redmi Note 4/4X одной командой"
 	@echo "  make [ARCH=...] disk           создать образ диска disk.img (RamFS сохраняется на него)"

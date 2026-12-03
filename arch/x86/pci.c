@@ -63,14 +63,22 @@ void pci_config_write32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, 
 
 int pci_find_device(uint16_t vendor, uint16_t device,
                     uint8_t *out_bus, uint8_t *out_dev, uint8_t *out_func) {
-    for (uint16_t d = 0; d < 32; d++) {
-        for (uint8_t f = 0; f < 8; f++) {
-            uint32_t id = pci_config_read32(0, (uint8_t)d, f, 0x00);
-            if ((id & 0xFFFF) == vendor && (id >> 16) == device) {
-                *out_bus = 0;
-                *out_dev = (uint8_t)d;
-                *out_func = f;
-                return 1;
+    for (uint16_t bus = 0; bus < 256; bus++) {
+        for (uint8_t d = 0; d < 32; d++) {
+            uint32_t id0 = pci_config_read32((uint8_t)bus, d, 0, 0x00);
+            if ((id0 & 0xFFFF) == 0xFFFF) continue;
+
+            uint32_t hdr = pci_config_read32((uint8_t)bus, d, 0, 0x0C);
+            uint8_t max_func = ((hdr >> 16) & 0x80) ? 8 : 1;
+
+            for (uint8_t f = 0; f < max_func; f++) {
+                uint32_t id = (f == 0) ? id0 : pci_config_read32((uint8_t)bus, d, f, 0x00);
+                if ((id & 0xFFFF) == vendor && (id >> 16) == device) {
+                    *out_bus = (uint8_t)bus;
+                    *out_dev = d;
+                    *out_func = f;
+                    return 1;
+                }
             }
         }
     }

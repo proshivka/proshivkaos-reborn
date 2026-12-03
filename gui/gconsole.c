@@ -1,6 +1,7 @@
 /* gui/gconsole.c */
 #include "gconsole.h"
 #include "utf8.h"
+#include "font.h"
 
 static void push_new_line(gconsole_t *gc) {
     if (gc->line_count < GC_MAX_LINES) {
@@ -27,7 +28,7 @@ void gconsole_init(gconsole_t *gc, const gui_window_t *win, uint8_t fg, uint8_t 
     gc->ink = fg;
     gc->use_rect = 0;
     gc->rect_x = gc->rect_y = gc->rect_w = gc->rect_h = 0;
-    gc->scale = 1;
+    gc->scale = 0;
     gc->shadow_valid = 0;
     gc->capture = 0;
     gc->capture_ctx = 0;
@@ -46,7 +47,21 @@ void gconsole_set_rect(gconsole_t *gc, int x, int y, int w, int h) {
 }
 
 void gconsole_set_scale(gconsole_t *gc, int scale) {
-    gc->scale = (scale < 1) ? 1 : scale;
+    if (scale < 0) scale = 0;
+    if (scale >= FONT_SCALES) scale = FONT_SCALES - 1;
+    gc->scale = scale;
+}
+
+static int effective_scale(const gconsole_t *gc) {
+    if (gc->scale > 0)
+        return gc->scale >= FONT_SCALES ? FONT_SCALES - 1 : gc->scale;
+    int sw = hal_gfx_width();
+    int sh = hal_gfx_height();
+    int min_dim = (sw < sh) ? sw : sh;
+    if (min_dim >= 1000) return 4;
+    if (min_dim >= 720)  return 3;
+    if (min_dim >= 480)  return 2;
+    return 1;
 }
 
 /* Единая точка получения области вывода: окно или явный прямоугольник. */
@@ -62,14 +77,15 @@ static void content_rect(const gconsole_t *gc, int *x, int *y, int *w, int *h) {
 int gconsole_cols(const gconsole_t *gc) {
     int cx, cy, cw, ch;
     content_rect(gc, &cx, &cy, &cw, &ch);
-    int cols = cw / hal_gfx_cell_w(gc->scale);
+    int scale = effective_scale(gc);
+    int cols = cw / hal_gfx_cell_w(scale);
     return cols < 1 ? 1 : cols;
 }
 
 int gconsole_rows(const gconsole_t *gc) {
     int cx, cy, cw, ch;
     content_rect(gc, &cx, &cy, &cw, &ch);
-    int scale = (gc->scale < 1) ? 1 : gc->scale;
+    int scale = effective_scale(gc);
     int rows = ch / (FONT_H * scale);
     return rows < 1 ? 1 : rows;
 }
@@ -187,7 +203,7 @@ void gconsole_render(gconsole_t *gc) {
     int cx, cy, cw, ch;
     content_rect(gc, &cx, &cy, &cw, &ch);
 
-    int scale = (gc->scale < 1) ? 1 : gc->scale;
+    int scale = effective_scale(gc);
     int cell_w = hal_gfx_cell_w(scale);
     int cell_h = FONT_H * scale;
 

@@ -84,15 +84,22 @@ static void settings_render(void) {
 
     /* --- Размер текста --- */
     draw_row(ROW_TEXT_SIZE, "TEXT SIZE");
-    static const char *size_labels[3] = { "S", "M", "L" };
-    for (int i = 0; i < 3; i++) {
-        int x, y, w, h;
-        control_rect(ROW_TEXT_SIZE, i, 3, &x, &y, &w, &h);
-        int active = (touch_ui_text_scale() == i + 1);
-        int pressed = (g_pressed_row == ROW_TEXT_SIZE && g_pressed_slot == i);
-        touch_draw_button(x, y, w, h, size_labels[i], pressed,
-                           active ? GFX_UI_ACCENT      : GFX_UI_SURFACE_2,
-                           active ? GFX_UI_ACCENT_DARK : GFX_UI_SURFACE);
+    {
+        int base = touch_text_scale();
+        if (base > 3) base = 3;
+        static const char *size_labels[3] = { "S", "M", "L" };
+        for (int i = 0; i < 3; i++) {
+            int x, y, w, h;
+            int target_scale = base - 1 + i;
+            if (target_scale < 1) target_scale = 1;
+            if (target_scale > 4) target_scale = 4;
+            control_rect(ROW_TEXT_SIZE, i, 3, &x, &y, &w, &h);
+            int active = (touch_ui_text_scale() == target_scale);
+            int pressed = (g_pressed_row == ROW_TEXT_SIZE && g_pressed_slot == i);
+            touch_draw_button(x, y, w, h, size_labels[i], pressed,
+                               active ? GFX_UI_ACCENT      : GFX_UI_SURFACE_2,
+                               active ? GFX_UI_ACCENT_DARK : GFX_UI_SURFACE);
+        }
     }
 
     /* --- Обои --- */
@@ -213,7 +220,15 @@ static void settings_on_touch(int type, int x, int y) {
     if (row != was_row || slot != was_slot) return;
 
     switch (row) {
-        case ROW_TEXT_SIZE: touch_ui_set_text_scale(slot + 1);   break;
+        case ROW_TEXT_SIZE: {
+            int base = touch_text_scale();
+            if (base > 3) base = 3;
+            int target_scale = base - 1 + slot;
+            if (target_scale < 1) target_scale = 1;
+            if (target_scale > 4) target_scale = 4;
+            touch_ui_set_text_scale(target_scale);
+            break;
+        }
         case ROW_WALLPAPER: touch_ui_set_wallpaper_mode(slot);    break;
         case ROW_DOTS:      touch_ui_set_touch_dots(!touch_ui_touch_dots()); break;
         default: break;

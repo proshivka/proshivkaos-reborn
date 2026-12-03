@@ -275,6 +275,13 @@ static void render_frame(void) {
     hal_gfx_present();
 }
 
+static int auto_ui_scale(int w, int h) {
+    int min_dim = (w < h) ? w : h;
+    if (min_dim >= 1000) return 3;
+    if (min_dim >= 480)  return 2;
+    return 1;
+}
+
 static void apply_resolution(int w, int h) {
     if (!hal_gfx_set_resolution(w, h))
         return;
@@ -283,7 +290,7 @@ static void apply_resolution(int w, int h) {
     screen_h = hal_gfx_height();
     mouse_x = screen_w / 2;
     mouse_y = screen_h / 2;
-    layout_windows();
+    apply_ui_scale(auto_ui_scale(screen_w, screen_h));
 
     render_frame();
 }
@@ -571,7 +578,7 @@ void gui_main(void) {
     files_app_init(&files_app, &wins[WIN_FILES], open_image_from_files);
     image_app_init(&img_app, &wins[WIN_IMAGE]);
     settings_app_init(&settings, &wins[WIN_SETTINGS], &desktop_bg);
-    apply_theme();
+    apply_ui_scale(auto_ui_scale(screen_w, screen_h));
 
     render_frame();
 

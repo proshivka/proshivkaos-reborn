@@ -453,7 +453,7 @@ void hal_gfx_fill_sphere(int cx, int cy, int r, int light_x, int light_y,
     }
 }
 
-/* ---------------- Текст (Roboto / Roboto Mono, UTF-8) ---------------- */
+/* ---------------- Текст (Roboto / Cascadia Code, UTF-8) ---------------- */
 
 static int aa_scale(int scale) {
     if (scale < 1) return 1;

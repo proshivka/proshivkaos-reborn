@@ -847,6 +847,7 @@ void touch_main(void) {
         hal_panic("no display: nuzhen -device ramfb");
 
     touch_theme_init(w, h);
+    g_text_scale = touch_text_scale();
     osk_init();
 
     hal_debug_text("6 podnimaem vvod\n");

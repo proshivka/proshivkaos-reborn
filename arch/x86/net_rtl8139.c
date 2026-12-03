@@ -7,6 +7,17 @@
 #include "ports.h"
 #include "pci.h"
 
+#ifdef __x86_64__
+extern uint64_t x86_64_virt_to_phys(const void *v);
+static inline uint32_t rtl_dma_addr(const void *v) {
+    return (uint32_t)x86_64_virt_to_phys(v);
+}
+#else
+static inline uint32_t rtl_dma_addr(const void *v) {
+    return (uint32_t)(uintptr_t)v;
+}
+#endif
+
 #define RTL_VENDOR  0x10EC
 #define RTL_DEVICE  0x8139
 
@@ -61,7 +72,7 @@ int hal_net_init(void) {
     for (int i = 0; i < 6; i++)
         mac[i] = inb(io_base + REG_IDR0 + i);
 
-    outl(io_base + REG_RBSTART, (uint32_t)(uintptr_t)rx_buf);
+    outl(io_base + REG_RBSTART, rtl_dma_addr(rx_buf));
     outw(io_base + REG_IMR, 0x0000);            /* прерывания выключены */
     /* AAP|APM|AM|AB (принимать всё нужное) + WRAP */
     outl(io_base + REG_RCR, 0x0F | (1u << 7));
@@ -86,7 +97,7 @@ int hal_net_send(const void *data, size_t len) {
     for (size_t i = 0; i < len; i++) dst[i] = src[i];
     while (len < MIN_FRAME) dst[len++] = 0;     /* дополнить до минимума */
 
-    outl(io_base + REG_TSAD0 + 4 * tx_cur, (uint32_t)(uintptr_t)dst);
+    outl(io_base + REG_TSAD0 + 4 * tx_cur, rtl_dma_addr(dst));
     outl(io_base + REG_TSD0  + 4 * tx_cur, (uint32_t)len);  /* старт */
 
     for (int i = 0; i < 1000000; i++) {

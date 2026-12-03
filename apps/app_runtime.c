@@ -283,9 +283,11 @@ int app_run(const char *name, int argc, char **argv) {
 }
 
 int hello_app_main(int argc, char **argv);
+int install_app_main(int argc, char **argv);
 
 void apps_builtin_init(void) {
     if (g_builtin_inited) return;
     g_builtin_inited = 1;
     app_register("hello", "primer programmy na app_api.h", hello_app_main);
+    app_register("install", "ustanovщик sistemy na disk", install_app_main);
 }

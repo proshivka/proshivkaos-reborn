@@ -24,8 +24,8 @@
  * data[] до size НЕЛЬЗЯ (выход за массив) — границу даёт ramfs_inline_len().
  * Без диска файлы по-прежнему ограничены окном.
  *
- * 4 КиБ окна + 64 кластера по 64 КиБ = 4 МиБ + 4 КиБ на файл. */
-#define RAMFS_CLUSTER_BYTES  (64u * 1024u)
+ * 4 КиБ окна + 64 кластера по 1 МиБ = 64 МиБ + 4 КиБ на файл. */
+#define RAMFS_CLUSTER_BYTES  (1024u * 1024u)
 #define RAMFS_MAX_CLUSTERS   64u
 #define RAMFS_MAX_BIG_SIZE   (RAMFS_MAX_FILE_SIZE + RAMFS_MAX_CLUSTERS * RAMFS_CLUSTER_BYTES)
 
@@ -53,6 +53,9 @@ int  ramfs_mkdir(const char *path);                         /* создать д
 /* Удалить файл или пустую директорию. 0 = ok; -1 — не найдено или "/";
  * -2 — директория не пуста. */
 int  ramfs_rm(const char *path);
+/* Принудительно удалить файл или директорию вместе с содержимым (не "/").
+ * Отсутствующий путь считается успехом (0). */
+int  ramfs_rm_force(const char *path);
 /* Переименовать/переместить файл или пустую директорию. 0 = ok; -1 — ошибка;
  * -2 — большой файл (> RAMFS_MAX_FILE_SIZE). */
 int  ramfs_rename(const char *old_path, const char *new_path);

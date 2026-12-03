@@ -25,6 +25,7 @@ static void *g_capture_ctx = 0;
 /* ---- Графическая текстовая консоль поверх UEFI GOP --------------------- */
 static volatile uint8_t *g_fb = NULL;
 static uint32_t g_fb_w = 0, g_fb_h = 0, g_fb_pitch = 0;
+static int g_scale = 1;
 static int g_cols = 80, g_rows = 25;
 static int g_cur_col = 0, g_cur_row = 0;
 static uint8_t g_fg = HAL_COLOR_LIGHT_GREY;
@@ -53,15 +54,20 @@ static uint8_t cp_to_slot(uint32_t cp) {
 
 static void fb_draw_glyph(int col, int row, uint8_t slot, uint32_t fg, uint32_t bg) {
     if (!g_fb) return;
-    int px = col * 8;
-    int py = row * 16;
+    int s = g_scale;
+    int px = col * 8 * s;
+    int py = row * 16 * s;
     const uint8_t *glyph = g_vga_font[slot];
 
     for (int y = 0; y < 16; y++) {
-        volatile uint32_t *line = (volatile uint32_t *)(g_fb + (size_t)(py + y) * g_fb_pitch) + px;
         uint8_t bits = glyph[y];
-        for (int x = 0; x < 8; x++) {
-            line[x] = (bits & (0x80 >> x)) ? fg : bg;
+        for (int sy = 0; sy < s; sy++) {
+            volatile uint32_t *line = (volatile uint32_t *)(g_fb + (size_t)(py + y * s + sy) * g_fb_pitch) + px;
+            for (int x = 0; x < 8; x++) {
+                uint32_t c = (bits & (0x80 >> x)) ? fg : bg;
+                for (int sx = 0; sx < s; sx++)
+                    line[x * s + sx] = c;
+            }
         }
     }
 }
@@ -81,15 +87,16 @@ static void fb_clear_all(void) {
 static void fb_scroll(void) {
     if (!g_fb || g_rows <= 1) return;
     uint32_t row_bytes = g_fb_pitch;
-    int text_h = g_rows * 16;
-    for (int y = 0; y < text_h - 16; y++) {
+    int step = 16 * g_scale;
+    int text_h = g_rows * step;
+    for (int y = 0; y < text_h - step; y++) {
         volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (size_t)y * row_bytes);
-        volatile uint32_t *src = (volatile uint32_t *)(g_fb + (size_t)(y + 16) * row_bytes);
+        volatile uint32_t *src = (volatile uint32_t *)(g_fb + (size_t)(y + step) * row_bytes);
         for (uint32_t x = 0; x < g_fb_w; x++)
             dst[x] = src[x];
     }
     uint32_t bg = vga16_rgb[g_bg & 0x0F];
-    for (int y = text_h - 16; y < text_h; y++) {
+    for (int y = text_h - step; y < text_h; y++) {
         volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (size_t)y * row_bytes);
         for (uint32_t x = 0; x < g_fb_w; x++)
             dst[x] = bg;
@@ -167,8 +174,12 @@ void hal_console_init(void) {
         g_fb_w     = (uint32_t)fb->width;
         g_fb_h     = (uint32_t)fb->height;
         g_fb_pitch = (uint32_t)fb->pitch;
-        g_cols     = (int)(g_fb_w / 8);
-        g_rows     = (int)(g_fb_h / 16);
+        int s      = (int)(g_fb_w / 640);
+        if (s < 1) s = 1;
+        if (s > 4) s = 4;
+        g_scale    = s;
+        g_cols     = (int)(g_fb_w / (8 * g_scale));
+        g_rows     = (int)(g_fb_h / (16 * g_scale));
         if (g_cols < 1) g_cols = 1;
         if (g_rows < 1) g_rows = 1;
         fb_clear_all();

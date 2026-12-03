@@ -1,4 +1,4 @@
-/* gui/font.h — сглаженные шрифты (Roboto, Roboto Mono), растрированные
+/* gui/font.h — сглаженные шрифты (Roboto, Cascadia Code), растрированные
  * заранее утилитой tools/fontgen.py. См. gui/font.c. */
 #ifndef GUI_FONT_H
 #define GUI_FONT_H
