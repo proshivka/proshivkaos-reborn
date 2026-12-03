@@ -11,7 +11,7 @@ TrueType — и не нужно: буквы растрируются здесь,
 приложений, рассчитанная на него, не съезжает.
 
     ui    — Roboto, кегль 8*s: подписи, заголовки, часы;
-    mono  — Roboto Mono, кегль 7*s: терминал, в клетку влезают и хвосты
+    mono  — Cascadia Code, кегль 7*s: терминал, в клетку влезают и хвосты
             букв вроде «у» и «р».
 
 Использование: python3 tools/fontgen.py > gui/font_data.c
@@ -112,7 +112,7 @@ def emit(name, path, em_of_scale, weight_of_scale, gamma_of_scale, thresh_of_sca
 def main():
     out = sys.stdout
     out.write("/* gui/font_data.c — СГЕНЕРИРОВАНО tools/fontgen.py, руками не править.\n")
-    out.write(" * Roboto и Roboto Mono, SIL Open Font License 1.1 (third_party/fonts). */\n")
+    out.write(" * Roboto и Cascadia Code, SIL Open Font License 1.1 (third_party/fonts). */\n")
     out.write('#include "font.h"\n\n')
     # На мелких масштабах (s=1,2) увеличиваем насыщенность и контраст,
     # чтобы тонкие штрихи Roboto не размывались при 8-9 px.
@@ -122,7 +122,7 @@ def main():
          lambda s: 0.65 if s == 1 else (0.85 if s == 2 else 1.0),
          lambda s: 24 if s == 1 else 0,
          out)
-    emit("mono", os.path.join(FONTS, "RobotoMono.ttf"),
+    emit("mono", os.path.join(FONTS, "CascadiaCode.ttf"),
          lambda s: 8 if s == 1 else 7 * s,
          lambda s: 500 if s == 1 else (450 if s == 2 else 400),
          lambda s: 0.65 if s == 1 else (0.85 if s == 2 else 1.0),

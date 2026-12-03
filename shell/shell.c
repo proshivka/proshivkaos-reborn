@@ -21,6 +21,9 @@
 #include "app_registry.h"
 #include "poscc.h"
 #include "pkg.h"
+#include "sh.h"
+#include "buildsys.h"
+#include "hal_time.h"
 
 #define CMD_BUF_SIZE   128
 #define CMD_MAX_ARGS   16
@@ -777,16 +780,31 @@ static int resolve_bin_pbin(const char *name, char *out, size_t max) {
     return poscc_is_pbin(out);
 }
 
-static void cmd_rm(int argc, char *argv[]) {
-    if (argc < 2) {
-        hal_console_write("использование: rm <файл|пустой_каталог>\n");
-        return;
+static int cmd_rm(int argc, char *argv[]) {
+    int force = 0;
+    int first_arg = 1;
+    for (int i = 1; i < argc; i++) {
+        if (str_eq(argv[i], "-f") || str_eq(argv[i], "-rf") || str_eq(argv[i], "-fr")) {
+            force = 1;
+            if (i == first_arg) first_arg++;
+        }
     }
-    char path[RAMFS_MAX_PATH_LEN];
-    path_resolve(argv[1], path, sizeof(path));
-    int rc = ramfs_rm(path);
-    if (rc == -2) hal_console_write("rm: каталог не пуст\n");
-    else if (rc != 0) hal_console_write("rm: не удалось удалить\n");
+    if (first_arg >= argc) {
+        if (force) return 0;
+        hal_console_write("использование: rm [-f] <файл|каталог>\n");
+        return 2;
+    }
+    int err = 0;
+    for (int i = 1; i < argc; i++) {
+        if (str_eq(argv[i], "-f") || str_eq(argv[i], "-rf") || str_eq(argv[i], "-fr"))
+            continue;
+        char path[RAMFS_MAX_PATH_LEN];
+        path_resolve(argv[i], path, sizeof(path));
+        int rc = force ? ramfs_rm_force(path) : ramfs_rm(path);
+        if (rc == -2) { hal_console_write("rm: каталог не пуст\n"); err = 1; }
+        else if (rc != 0) { hal_console_write("rm: не удалось удалить\n"); err = 1; }
+    }
+    return err;
 }
 
 static void cmd_mv(int argc, char *argv[]) {
@@ -888,7 +906,7 @@ static void cmd_help(void) {
         "  mkdir <каталог>      - создать каталог\n"
         "  cat <файл>           - вывести содержимое файла\n"
         "  touch <файл>         - создать пустой файл\n"
-        "  rm <путь>            - удалить файл или пустой каталог\n"
+        "  rm [-f] <путь>       - удалить файл или каталог (-f: рекурсивно)\n"
         "  mv <откуда> <куда>   - переименовать/переместить\n"
         "  clear                - очистить вывод консоли\n"
         "  echo                 - выводит текст\n"
@@ -903,6 +921,9 @@ static void cmd_help(void) {
         "  pkg <cmd>            - пакетный менеджер (pkg help)\n"
         "  rx <путь>            - приём файла по UART (hex + '.')\n"
         "  run <app> [args...]  - запустить программу или .pbin\n"
+        "  sh <файл.sh> [args]  - выполнить .sh скрипт\n"
+        "  cmake [-S s] [-B b]  - генерация build.ninja из CMakeLists.txt\n"
+        "  ninja [-C dir]       - инкрементальная сборка по build.ninja\n"
         "  help                 - эта справка\n"
         "  ifconfig             - MAC-адрес сетевой карты\n"
         "  arping               - проверка сети (ARP к 10.0.2.2)\n"
@@ -934,7 +955,7 @@ static void print_prompt(void) {
  * добавил команду — добавь её имя сюда. */
 static const char *const COMMANDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "neofetch", "df", "fsinfo",
-    "apps", "cc", "c++", "cxx", "g++", "pkg", "rx", "run", "help",
+    "apps", "cc", "c++", "cxx", "g++", "pkg", "rx", "run", "sh", "cmake", "ninja", "help",
     "clear", "echo",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
@@ -972,14 +993,82 @@ static int split_redirect(char *line, char **out_file, int *append) {
     return 0;
 }
 
-static void exec_shell_cmd(int argc, char *argv[]) {
+static sh_env_t g_shell_sh;
+static int shell_run_line_rc(void *user, char *line);
+
+static void shell_sh_print(void *user, const char *s) {
+    (void)user;
+    hal_console_write(s);
+}
+
+static void shell_sh_sleep(void *user, uint32_t ms) {
+    (void)user;
+    hal_time_delay_ms(ms);
+}
+
+static void shell_sh_resolve(void *user, const char *in, char *out, size_t max) {
+    (void)user;
+    path_resolve(in, out, max);
+}
+
+static int shell_sh_readline(void *user, char *buf, size_t max) {
+    (void)user;
+    if (!max) return -1;
+    size_t n = 0;
+    for (;;) {
+        char c = hal_console_getc();
+        if (c == '\r' || c == '\n') {
+            hal_console_putc('\n');
+            buf[n] = '\0';
+            return 0;
+        }
+        if ((c == '\b' || c == 127) && n > 0) {
+            n--;
+            hal_console_write("\b \b");
+            continue;
+        }
+        if ((unsigned char)c >= 32 && n + 1 < max) {
+            buf[n++] = c;
+            hal_console_putc(c);
+        }
+    }
+}
+
+static void cmd_sh(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: sh <файл.sh> [аргументы...] | sh -c <команда>\n");
+        return;
+    }
+    if (str_eq(argv[1], "-c")) {
+        if (argc < 3) {
+            hal_console_write("использование: sh -c <команда>\n");
+            return;
+        }
+        sh_eval_line(&g_shell_sh, argv[2]);
+        return;
+    }
+    char path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[1], path, sizeof(path));
+    sh_run_file(&g_shell_sh, path, argc - 1, (const char **)&argv[1]);
+}
+
+static void shell_make_buildsys_ctx(buildsys_ctx_t *bc) {
+    bc->user         = 0;
+    bc->cwd          = g_cwd;
+    bc->print        = shell_sh_print;
+    bc->exec_line    = shell_run_line_rc;
+    bc->resolve_path = shell_sh_resolve;
+    bc->check_cancel = 0;
+}
+
+static int exec_shell_cmd(int argc, char *argv[]) {
         if (str_eq(argv[0], "ls"))            cmd_ls(argc, argv);
         else if (str_eq(argv[0], "cd"))       cmd_cd(argc, argv);
         else if (str_eq(argv[0], "pwd"))      cmd_pwd();
         else if (str_eq(argv[0], "mkdir"))    cmd_mkdir(argc, argv);
         else if (str_eq(argv[0], "cat"))      cmd_cat(argc, argv);
         else if (str_eq(argv[0], "touch"))    cmd_touch(argc, argv);
-        else if (str_eq(argv[0], "rm"))       cmd_rm(argc, argv);
+        else if (str_eq(argv[0], "rm"))       return cmd_rm(argc, argv);
         else if (str_eq(argv[0], "mv"))       cmd_mv(argc, argv);
         else if (str_eq(argv[0], "edit"))     cmd_edit(argc, argv);
         else if (str_eq(argv[0], "neofetch")) cmd_neofetch();
@@ -992,6 +1081,9 @@ static void exec_shell_cmd(int argc, char *argv[]) {
         else if (str_eq(argv[0], "pkg"))      cmd_pkg(argc, argv);
         else if (str_eq(argv[0], "rx"))       cmd_rx(argc, argv);
         else if (str_eq(argv[0], "run"))      cmd_run(argc, argv);
+        else if (str_eq(argv[0], "sh"))       { cmd_sh(argc, argv); return g_shell_sh.last_status; }
+        else if (str_eq(argv[0], "cmake"))    { buildsys_ctx_t bc; shell_make_buildsys_ctx(&bc); return cmake_main(&bc, argc, argv); }
+        else if (str_eq(argv[0], "ninja"))    { buildsys_ctx_t bc; shell_make_buildsys_ctx(&bc); return ninja_main(&bc, argc, argv); }
         else if (str_eq(argv[0], "ifconfig")) cmd_ifconfig();
         else if (str_eq(argv[0], "arping"))   cmd_arping();
         else if (str_eq(argv[0], "help"))     cmd_help();
@@ -1010,23 +1102,90 @@ static void exec_shell_cmd(int argc, char *argv[]) {
             path_resolve(argv[0], pbin_path, sizeof(pbin_path));
             if (poscc_is_pbin(pbin_path) || resolve_bin_pbin(argv[0], pbin_path, sizeof(pbin_path))) {
                 poscc_exec_file(pbin_path, argc, argv);
+            } else if (sh_is_script_file(pbin_path)) {
+                return sh_run_file(&g_shell_sh, pbin_path, argc, (const char **)argv);
             } else {
                 hal_console_write("неизвестная команда: ");
                 hal_console_write(argv[0]);
                 hal_console_putc('\n');
+                return 127;
             }
         }
+        return 0;
+}
+
+static int shell_run_line_rc(void *user, char *line) {
+    (void)user;
+    char *argv[CMD_MAX_ARGS];
+    char *redir_file = 0;
+    int append = 0;
+    int has_redir = split_redirect(line, &redir_file, &append);
+    if (has_redir < 0) {
+        hal_console_write("ошибка синтаксиса: укажите файл после >\n");
+        return 2;
+    }
+
+    int argc = tokenize(line, argv, CMD_MAX_ARGS);
+    if (argc == 0)
+        return 0;
+
+    if (has_redir == 0)
+        return exec_shell_cmd(argc, argv);
+
+    char redir_path[RAMFS_MAX_PATH_LEN];
+    path_resolve(redir_file, redir_path, sizeof(redir_path));
+
+    shell_redir_t cap = { g_shell_redir_buf, 0, sizeof(g_shell_redir_buf) };
+    hal_console_set_capture(shell_capture_putc, &cap);
+    int rc = exec_shell_cmd(argc, argv);
+    hal_console_set_capture(0, 0);
+
+    if (ramfs_is_dir(redir_path)) {
+        hal_console_write("ошибка: это каталог\n");
+        return 1;
+    }
+
+    int wr = -1;
+    if (append) {
+        size_t cur_len = 0;
+        if (ramfs_lookup(redir_path)) {
+            long r = ramfs_read(redir_path, 0, g_shell_redir_merge, sizeof(g_shell_redir_merge));
+            if (r > 0) cur_len = (size_t)r;
+        } else {
+            ramfs_touch(redir_path);
+        }
+        size_t copy_len = cap.len;
+        if (cur_len + copy_len > sizeof(g_shell_redir_merge))
+            copy_len = sizeof(g_shell_redir_merge) - cur_len;
+        for (size_t i = 0; i < copy_len; i++)
+            g_shell_redir_merge[cur_len + i] = cap.buf[i];
+        wr = ramfs_write(redir_path, g_shell_redir_merge, cur_len + copy_len);
+    } else {
+        ramfs_touch(redir_path);
+        wr = ramfs_write(redir_path, cap.buf, cap.len);
+    }
+    if (wr != 0) {
+        hal_console_write("ошибка записи в файл\n");
+        return 1;
+    }
+    return rc;
 }
 
 /* ---------------- Главный цикл ---------------- */
 
 void shell_run(void) {
     char line[CMD_BUF_SIZE];
-    char *argv[CMD_MAX_ARGS];
 
     app_backend_console_init();
     apps_builtin_init();
     pkg_backend_net_init();
+    sh_env_init(&g_shell_sh);
+    g_shell_sh.exec_line    = shell_run_line_rc;
+    g_shell_sh.print        = shell_sh_print;
+    g_shell_sh.read_line    = shell_sh_readline;
+    g_shell_sh.sleep_ms     = shell_sh_sleep;
+    g_shell_sh.resolve_path = shell_sh_resolve;
+
     cmd_help();
 
     if (hal_net_init() != 0)
@@ -1036,59 +1195,10 @@ void shell_run(void) {
 
     for (;;) {
         print_prompt();
-                line_read(line, CMD_BUF_SIZE, print_prompt,
-                         COMMANDS, sizeof COMMANDS / sizeof COMMANDS[0]);
+        line_read(line, CMD_BUF_SIZE, print_prompt,
+                  COMMANDS, sizeof COMMANDS / sizeof COMMANDS[0]);
 
-        char *redir_file = 0;
-        int append = 0;
-        int has_redir = split_redirect(line, &redir_file, &append);
-        if (has_redir < 0) {
-            hal_console_write("ошибка синтаксиса: укажите файл после >\n");
-            continue;
-        }
-
-        int argc = tokenize(line, argv, CMD_MAX_ARGS);
-        if (argc == 0)
-            continue;
-
-        if (has_redir == 0) {
-            exec_shell_cmd(argc, argv);
-            continue;
-        }
-
-        char redir_path[RAMFS_MAX_PATH_LEN];
-        path_resolve(redir_file, redir_path, sizeof(redir_path));
-
-        shell_redir_t cap = { g_shell_redir_buf, 0, sizeof(g_shell_redir_buf) };
-        hal_console_set_capture(shell_capture_putc, &cap);
-        exec_shell_cmd(argc, argv);
-        hal_console_set_capture(0, 0);
-
-        if (ramfs_is_dir(redir_path)) {
-            hal_console_write("ошибка: это каталог\n");
-            continue;
-        }
-
-        int wr = -1;
-        if (append) {
-            size_t cur_len = 0;
-            if (ramfs_lookup(redir_path)) {
-                long r = ramfs_read(redir_path, 0, g_shell_redir_merge, sizeof(g_shell_redir_merge));
-                if (r > 0) cur_len = (size_t)r;
-            } else {
-                ramfs_touch(redir_path);
-            }
-            size_t copy_len = cap.len;
-            if (cur_len + copy_len > sizeof(g_shell_redir_merge))
-                copy_len = sizeof(g_shell_redir_merge) - cur_len;
-            for (size_t i = 0; i < copy_len; i++)
-                g_shell_redir_merge[cur_len + i] = cap.buf[i];
-            wr = ramfs_write(redir_path, g_shell_redir_merge, cur_len + copy_len);
-        } else {
-            ramfs_touch(redir_path);
-            wr = ramfs_write(redir_path, cap.buf, cap.len);
-        }
-        if (wr != 0)
-            hal_console_write("ошибка записи в файл\n");
+        g_shell_sh.exit_requested = 0;
+        sh_eval_line(&g_shell_sh, line);
     }
 }

@@ -6,6 +6,8 @@
 #include "poscc.h"
 #include "pkg.h"
 #include "editor.h"
+#include "sh.h"
+#include "buildsys.h"
 
 static void term_ed_get_size(void *ctx, int *r, int *c) {
     terminal_app_t *app = (terminal_app_t *)ctx;
@@ -350,10 +352,36 @@ static int resolve_bin_pbin(const char *name, char *out, size_t max) {
     return poscc_is_pbin(out);
 }
 
-static void exec_command(terminal_app_t *app, char *line) {
+static sh_env_t g_term_sh;
+static int run_command(terminal_app_t *app, char *line);
+
+static int term_sh_exec_line(void *user, char *line) {
+    return run_command((terminal_app_t *)user, line);
+}
+
+static void term_sh_print(void *user, const char *s) {
+    terminal_app_t *app = (terminal_app_t *)user;
+    gconsole_putc(&app->console, '\n');
+    gconsole_write(&app->console, s);
+}
+
+static void term_sh_sleep(void *user, uint32_t ms) {
+    (void)user;
+    hal_time_delay_ms(ms);
+}
+
+static void term_sh_resolve(void *user, const char *in, char *out, size_t max) {
+    resolve_path((terminal_app_t *)user, in, out, max);
+}
+
+static int term_sh_cancel(void *user) {
+    return terminal_app_cancel_requested((const terminal_app_t *)user);
+}
+
+static int exec_command(terminal_app_t *app, char *line) {
     char *argv[TERM_MAX_ARGS];
     int argc = tokenize(line, argv, TERM_MAX_ARGS);
-    if (argc == 0) return;
+    if (argc == 0) return 0;
 
     char path[RAMFS_MAX_PATH_LEN];
 
@@ -396,15 +424,15 @@ static void exec_command(terminal_app_t *app, char *line) {
         }
 
     } else if (str_eq(argv[0], "mkdir")) {
-        if (argc < 2) { print_error(app, "использование: mkdir <каталог>"); return; }
+        if (argc < 2) { print_error(app, "использование: mkdir <каталог>"); return 2; }
         resolve_path(app, argv[1], path, sizeof(path));
-        ramfs_mkdir(path);
+        return ramfs_mkdir(path) == 0 ? 0 : 1;
 
     } else if (str_eq(argv[0], "cat")) {
-        if (argc < 2) { print_error(app, "использование: cat <файл>"); return; }
+        if (argc < 2) { print_error(app, "использование: cat <файл>"); return 2; }
         resolve_path(app, argv[1], path, sizeof(path));
         const ramfs_file_t *f = ramfs_lookup(path);
-        if (!f || f->is_dir) { print_error(app, "не найдено"); return; }
+        if (!f || f->is_dir) { print_error(app, "не найдено"); return 1; }
         gconsole_putc(&app->console, '\n');
         uint8_t chunk[256];
         size_t off = 0;
@@ -421,36 +449,55 @@ static void exec_command(terminal_app_t *app, char *line) {
         }
 
     } else if (str_eq(argv[0], "touch")) {
-        if (argc < 2) { print_error(app, "использование: touch <файл>"); return; }
+        if (argc < 2) { print_error(app, "использование: touch <файл>"); return 2; }
         resolve_path(app, argv[1], path, sizeof(path));
-        ramfs_touch(path);
+        int rc = ramfs_touch(path);
         gconsole_write(&app->console, "\nготово");
+        return rc == 0 ? 0 : 1;
 
     } else if (str_eq(argv[0], "rm")) {
-        if (argc < 2) { print_error(app, "использование: rm <путь>"); return; }
-        resolve_path(app, argv[1], path, sizeof(path));
-        int rc = ramfs_rm(path);
-        if (rc == -2) print_error(app, "каталог не пуст");
-        else if (rc != 0) print_error(app, "не удалось удалить");
+        int force = 0;
+        int any = 0;
+        for (int i = 1; i < argc; i++) {
+            if (str_eq(argv[i], "-f") || str_eq(argv[i], "-rf") || str_eq(argv[i], "-fr"))
+                force = 1;
+            else
+                any = 1;
+        }
+        if (!any) {
+            if (force) return 0;
+            print_error(app, "использование: rm [-f] <путь>");
+            return 2;
+        }
+        int err = 0;
+        for (int i = 1; i < argc; i++) {
+            if (str_eq(argv[i], "-f") || str_eq(argv[i], "-rf") || str_eq(argv[i], "-fr"))
+                continue;
+            resolve_path(app, argv[i], path, sizeof(path));
+            int rc = force ? ramfs_rm_force(path) : ramfs_rm(path);
+            if (rc == -2) { print_error(app, "каталог не пуст"); err = 1; }
+            else if (rc != 0) { print_error(app, "не удалось удалить"); err = 1; }
+        }
+        if (err) return 1;
 
     } else if (str_eq(argv[0], "mv")) {
-        if (argc < 3) { print_error(app, "использование: mv <откуда> <куда>"); return; }
+        if (argc < 3) { print_error(app, "использование: mv <откуда> <куда>"); return 2; }
         char dst[RAMFS_MAX_PATH_LEN];
         resolve_path(app, argv[1], path, sizeof(path));
         resolve_path(app, argv[2], dst, sizeof(dst));
-        if (ramfs_rename(path, dst) != 0) print_error(app, "не удалось переместить");
+        if (ramfs_rename(path, dst) != 0) { print_error(app, "не удалось переместить"); return 1; }
 
     } else if (str_eq(argv[0], "edit")) {
-        if (argc < 2) { print_error(app, "использование: edit <файл>"); return; }
+        if (argc < 2) { print_error(app, "использование: edit <файл>"); return 2; }
         resolve_path(app, argv[1], path, sizeof(path));
         app->in_edit_mode = 1;
         editor_open(path);
         term_ed_render(app);
-        return;
+        return 0;
 
     } else if (str_eq(argv[0], "clear")) {
         gconsole_clear(&app->console);
-        return;   /* без \n перед следующим промптом — экран и так пуст */
+        return 0;   /* без \n перед следующим промптом — экран и так пуст */
 
     } else if (str_eq(argv[0], "date")) {
         int y, mo, d, h, mi, s;
@@ -627,9 +674,37 @@ static void exec_command(terminal_app_t *app, char *line) {
             }
         }
 
+    } else if (str_eq(argv[0], "sh")) {
+        if (argc < 2) {
+            print_error(app, "использование: sh <файл.sh> [аргументы...] | sh -c <команда>");
+            return 2;
+        }
+        g_term_sh.user = app;
+        if (str_eq(argv[1], "-c")) {
+            if (argc < 3) {
+                print_error(app, "использование: sh -c <команда>");
+                return 2;
+            }
+            return sh_eval_line(&g_term_sh, argv[2]);
+        }
+        resolve_path(app, argv[1], path, sizeof(path));
+        return sh_run_file(&g_term_sh, path, argc - 1, (const char **)&argv[1]);
+
+    } else if (str_eq(argv[0], "cmake")) {
+        buildsys_ctx_t bc = {
+            app, app->cwd, term_sh_print, term_sh_exec_line, term_sh_resolve, term_sh_cancel
+        };
+        return cmake_main(&bc, argc, argv);
+
+    } else if (str_eq(argv[0], "ninja")) {
+        buildsys_ctx_t bc = {
+            app, app->cwd, term_sh_print, term_sh_exec_line, term_sh_resolve, term_sh_cancel
+        };
+        return ninja_main(&bc, argc, argv);
+
     } else if (str_eq(argv[0], "help")) {
         gconsole_write(&app->console, "\nls cd pwd mkdir cat touch rm mv edit echo");
-        gconsole_write(&app->console, "\nclear date uptime neofetch df fsinfo apps cc pkg run help");
+        gconsole_write(&app->console, "\nclear date uptime neofetch df fsinfo apps cc pkg run sh cmake ninja help");
         if (ext_help) {
             gconsole_putc(&app->console, '\n');
             gconsole_write(&app->console, ext_help);
@@ -649,24 +724,29 @@ static void exec_command(terminal_app_t *app, char *line) {
             gconsole_putc(&app->console, '\n');
             poscc_exec_file(path, argc, argv);
             term_unbind_console(&prev);
+        } else if (sh_is_script_file(path)) {
+            term_unbind_console(&prev);
+            g_term_sh.user = app;
+            return sh_run_file(&g_term_sh, path, argc, (const char **)argv);
         } else {
             term_unbind_console(&prev);
             print_error(app, "неизвестная команда");
+            return 127;
         }
     }
+    return 0;
 }
 
-static void run_command(terminal_app_t *app, char *line) {
+static int run_command(terminal_app_t *app, char *line) {
     char *redir_file = 0;
     int append = 0;
     int has_redir = split_redirect(line, &redir_file, &append);
     if (has_redir < 0) {
         print_error(app, "ошибка синтаксиса: ожидается файл после >");
-        return;
+        return 2;
     }
     if (has_redir == 0) {
-        exec_command(app, line);
-        return;
+        return exec_command(app, line);
     }
 
     char redir_path[RAMFS_MAX_PATH_LEN];
@@ -674,7 +754,7 @@ static void run_command(terminal_app_t *app, char *line) {
 
     redir_cap_t cap = { g_redir_buf, 0, sizeof(g_redir_buf) };
     gconsole_set_capture(&app->console, redir_capture_putc, &cap);
-    exec_command(app, line);
+    int rc = exec_command(app, line);
     gconsole_set_capture(&app->console, 0, 0);
 
     size_t start = 0;
@@ -687,7 +767,7 @@ static void run_command(terminal_app_t *app, char *line) {
 
     if (ramfs_is_dir(redir_path)) {
         print_error(app, "это каталог");
-        return;
+        return 1;
     }
 
     int wr = -1;
@@ -711,7 +791,11 @@ static void run_command(terminal_app_t *app, char *line) {
         wr = ramfs_write(redir_path, cap.buf + start, out_len);
     }
 
-    if (wr != 0) print_error(app, "ошибка записи");
+    if (wr != 0) {
+        print_error(app, "ошибка записи");
+        return 1;
+    }
+    return rc;
 }
 
 void terminal_app_init(terminal_app_t *app, const gui_window_t *win) {
@@ -733,6 +817,14 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
     str_copy(app->cwd, TERM_HOME_DIR, sizeof(app->cwd));
     apps_builtin_init();
 
+    sh_env_init(&g_term_sh);
+    g_term_sh.user         = app;
+    g_term_sh.exec_line    = term_sh_exec_line;
+    g_term_sh.print        = term_sh_print;
+    g_term_sh.sleep_ms     = term_sh_sleep;
+    g_term_sh.resolve_path = term_sh_resolve;
+    g_term_sh.check_cancel = term_sh_cancel;
+
     gconsole_write(&app->console, "Терминал proshivkaOS");
     print_prompt(app);
 }
@@ -741,10 +833,10 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
 
 static const char *const TERM_CMDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "clear",
-    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "c++", "cxx", "g++", "pkg", "run", "help",
+    "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "c++", "cxx", "g++", "pkg", "run", "sh", "cmake", "ninja", "help",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
-#define TERM_LOCAL_CMD_COUNT 24
+#define TERM_LOCAL_CMD_COUNT 27
 #define TERM_ALL_CMD_COUNT   (sizeof(TERM_CMDS) / sizeof(TERM_CMDS[0]))
 
 static const char *const TERM_FILE_CMDS[] = { "ls", "cd", "cat", "edit", "touch", "mkdir" };
@@ -923,7 +1015,9 @@ void terminal_app_handle_key(terminal_app_t *app, int key) {
                 gconsole_putc(&app->console, '\n');
             }
         } else {
-            run_command(app, app->line);
+            g_term_sh.user = app;
+            g_term_sh.exit_requested = 0;
+            sh_eval_line(&g_term_sh, app->line);
         }
 
         app->line_len = 0;

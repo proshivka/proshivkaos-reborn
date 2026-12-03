@@ -13,9 +13,9 @@
 #include <stdint.h>   /* freestanding header, идёт с компилятором, не с libc */
 #include <stddef.h>   /* size_t — тоже freestanding */
 
-/* Версия системы. Одна строка на весь проект: её показывают и neofetch в
+/* Версия и кодовое имя системы. Одна строка на весь проект: её показывают и neofetch в
  * терминале, и экран "о системе". */
-#define PROSHIVKAOS_VERSION "0.8.0"
+#define PROSHIVKAOS_VERSION "0.12.0 Nizhny Novgorod"
 
 /* ---------------- Консоль ---------------- */
 void hal_console_init(void);
