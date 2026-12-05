@@ -25,7 +25,12 @@ extern const size_t  g_sample_about_png_len;
 extern const uint8_t g_sample_ineffa_gif[];
 extern const size_t  g_sample_ineffa_gif_len;
 
-static uint8_t       g_file_buf[RAMFS_MAX_BIG_SIZE];
+/* Буфер файла-картинки лежит в BSS ядра. Раньше он был размером
+ * RAMFS_MAX_BIG_SIZE (256 МиБ) — из-за этого образ ядра раздувался до ~490 МиБ,
+ * и Limine падал с "High memory allocator: Out of memory" ещё до старта ядра.
+ * Декодеры PNG/GIF всё равно ограничены 1024x1024, так что 4 МиБ достаточно. */
+#define IMAGE_MAX_FILE_BYTES (4u * 1024u * 1024u)
+static uint8_t       g_file_buf[IMAGE_MAX_FILE_BYTES];
 static uint32_t      g_img_pixels[PNG_MAX_WIDTH * PNG_MAX_HEIGHT];
 static uint32_t      g_gif_restore[GIF_MAX_PIXELS];
 static gif_decoder_t g_gif;
@@ -159,6 +164,12 @@ void image_app_open(image_app_t *app, const char *path) {
         g_has_image = 0;
         g_gif_playing = 0;
         g_err_msg = "Файл не найден";
+        return;
+    }
+    if (f->size > IMAGE_MAX_FILE_BYTES) {
+        g_has_image = 0;
+        g_gif_playing = 0;
+        g_err_msg = "Файл слишком большой (>4 МБ)";
         return;
     }
     long n = ramfs_read(path, 0, g_file_buf, sizeof(g_file_buf));

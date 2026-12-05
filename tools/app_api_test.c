@@ -47,6 +47,8 @@ static long   mock_fs_read(const char *p, size_t off, void *buf, size_t len) {
 }
 
 static uint64_t mock_time_ms(void) { return 12345u; }
+static uint64_t mock_uptime_s(void) { return 77u; }
+static uint64_t mock_uptime_poison(void) { return 999u; }
 
 int app_main_args(int argc, char **argv) {
     assert(app_api_version() == POS_API_VERSION);
@@ -55,6 +57,7 @@ int app_main_args(int argc, char **argv) {
     assert(strcmp(app_cpu_name(), "TestCPU") == 0);
     assert(strcmp(app_board_name(), "TestBoard") == 0);
     assert(app_time_ms() == 12345u);
+    assert(app_uptime_s() == 77u);
 
     assert(app_fs_exists("/hello.txt") == 1);
     assert(app_fs_is_dir("/") == 1);
@@ -92,6 +95,7 @@ int main(void) {
     api.alloc      = malloc;
     api.free       = free;
     api.time_ms    = mock_time_ms;
+    api.uptime_s   = mock_uptime_s;
     api.fs_exists  = mock_fs_exists;
     api.fs_is_dir  = mock_fs_is_dir;
     api.fs_size    = mock_fs_size;
@@ -111,6 +115,24 @@ int main(void) {
     bad.size = 8;
     assert(pos_app_entry(&bad, 0, NULL) == -1);
     assert(pos_app_entry(NULL, 0, NULL) == -1);
+
+    /* app_uptime_s(): без поля uptime_s — запасной путь app_time_ms() / 1000. */
+    pos_api_t no_uptime = api;
+    no_uptime.uptime_s = NULL;
+    g_pos_api = &no_uptime;
+    assert(app_uptime_s() == 12u);   /* 12345 мс -> 12 с */
+
+    /* Таблица от более старого ядра: size не покрывает uptime_s. Поле читать
+     * нельзя (за границей таблицы мусор), даже если там «лежит» указатель. */
+    pos_api_t old_kernel = api;
+    old_kernel.size = (uint32_t)offsetof(pos_api_t, uptime_s);
+    old_kernel.uptime_s = mock_uptime_poison;
+    g_pos_api = &old_kernel;
+    assert(app_uptime_s() == 12u);
+
+    /* Совсем без таблицы — безопасный 0. */
+    g_pos_api = NULL;
+    assert(app_uptime_s() == 0u);
 
     printf("APP API TEST: ALL OK\n");
     return 0;

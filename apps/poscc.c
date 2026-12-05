@@ -194,7 +194,10 @@ enum {
     SYS_MEMSET,
     SYS_MEMCPY,
     SYS_PRINT_INT,
-    SYS_PRINT_BOOL
+    SYS_PRINT_BOOL,
+    /* Новые вызовы API добавляются только В КОНЕЦ: номера записаны в готовые
+     * .pbin, и вставка в середину сломала бы уже скомпилированные программы. */
+    SYS_UPTIME_S
 };
 
 /* ---------------- Типы и символы ---------------- */
@@ -1038,6 +1041,7 @@ static void init_builtins(void) {
     add_syscall_sym("app_mem_total",   SYS_MEM_TOTAL,   TY_ULONG, 0, 0);
     add_syscall_sym("app_time_ms",     SYS_TIME_MS,     TY_ULONG, 0, 0);
     add_syscall_sym("app_time_us",     SYS_TIME_US,     TY_ULONG, 0, 0);
+    add_syscall_sym("app_uptime_s",    SYS_UPTIME_S,    TY_ULONG, 0, 0);
     add_syscall_sym("app_sleep_ms",    SYS_SLEEP_MS,    TY_VOID, 0, 1);
     add_syscall_sym("app_rtc",         SYS_RTC,         TY_VOID, 0, 6);
     add_syscall_sym("app_fs_exists",   SYS_FS_EXISTS,   TY_INT,  0, 1);
@@ -3177,6 +3181,7 @@ static int64_t vm_syscall(uint8_t id, uint8_t argc) {
         case SYS_MEM_TOTAL:   return (int64_t)app_mem_total();
         case SYS_TIME_MS:     return (int64_t)app_time_ms();
         case SYS_TIME_US:     return (int64_t)app_time_us();
+        case SYS_UPTIME_S:    return (int64_t)app_uptime_s();
         case SYS_SLEEP_MS:    app_sleep_ms((uint32_t)a[0]); return 0;
         case SYS_RTC:
             app_rtc((int *)(uintptr_t)a[0], (int *)(uintptr_t)a[1],

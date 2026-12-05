@@ -180,6 +180,38 @@ endif
 SCREEN_W ?= 400
 SCREEN_H ?= 800
 
+# Стартовое разрешение оконного интерфейса (gui / gui-run / gui-iso). Задаётся
+# теми же флагами, что и у тач-сборки, но ТОЛЬКО если их передали явно:
+#   make gui-run SCREEN_W=1440 SCREEN_H=900
+# (по умолчанию SCREEN_W/SCREEN_H = 400x800 — это портрет тач-сборки, для окон
+# он не годится). Можно и напрямую: make gui-run GUI_W=1440 GUI_H=900.
+# Без флагов поведение прежнее: x86 стартует с 320x200, x86_64 — с режима,
+# который выставил Limine (1920x1080). Менять разрешение можно и на лету —
+# в приложении «Настройки» (A/B/C/E/F). Если режим недоступен, GUI тихо
+# остаётся на том, что есть. Нужны оба числа сразу.
+ifeq ($(origin GUI_W),undefined)
+  ifneq ($(filter command%,$(origin SCREEN_W)),)
+    GUI_W := $(SCREEN_W)
+  endif
+endif
+ifeq ($(origin GUI_H),undefined)
+  ifneq ($(filter command%,$(origin SCREEN_H)),)
+    GUI_H := $(SCREEN_H)
+  endif
+endif
+GUI_RES_FLAGS :=
+GUI_LIMINE_RES :=
+ifneq ($(strip $(GUI_W))$(strip $(GUI_H)),)
+  ifeq ($(and $(strip $(GUI_W)),$(strip $(GUI_H))),)
+    $(error Разрешение GUI задаётся парой: SCREEN_W=<ширина> SCREEN_H=<высота> (или GUI_W/GUI_H))
+  endif
+  ifeq ($(shell printf '%s %s' '$(strip $(GUI_W))' '$(strip $(GUI_H))' | grep -Ec '^[1-9][0-9]* [1-9][0-9]*$$'),0)
+    $(error Разрешение GUI должно быть целыми положительными числами, получено: $(GUI_W)x$(GUI_H))
+  endif
+  GUI_RES_FLAGS  := -DPROSHIVKA_GUI_W=$(strip $(GUI_W)) -DPROSHIVKA_GUI_H=$(strip $(GUI_H))
+  GUI_LIMINE_RES := $(strip $(GUI_W))x$(strip $(GUI_H))x32
+endif
+
 # Конкретная плата (имеет смысл только для ARCH=arm64). По умолчанию —
 # эмулятор (arch/arm64/boards/qemu.h). BOARD=mido подключает
 # arch/arm64/boards/mido.h: адреса реального Xiaomi Redmi Note 4/4X,
@@ -228,6 +260,7 @@ endif
 CFLAGS := -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
           -fno-builtin -Wall -Wextra -O2 $(ARCH_CFLAGS) \
           -DPROSHIVKA_SCREEN_W=$(SCREEN_W) -DPROSHIVKA_SCREEN_H=$(SCREEN_H) \
+          $(GUI_RES_FLAGS) \
           -Ihal -Ifs -Ishell -Iapps -Inet -Inet/ssh -Igui -Igui/touch $(ARCH_INC) \
           $(EXTRA_CFLAGS)
 
@@ -888,7 +921,7 @@ define uefi_prepare_esp
 	rm -rf $(BUILD)/esp
 	mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/boot/limine
 	cp $(LIMINE_EFI) $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
-	cp boot/limine/limine.conf $(BUILD)/esp/boot/limine/limine.conf
+	sed 's|^\( *resolution:\).*|\1 $(or $(2),1920x1080x32)|' boot/limine/limine.conf > $(BUILD)/esp/boot/limine/limine.conf
 	cp $(1) $(BUILD)/esp/boot/kernel.elf
 endef
 
@@ -900,7 +933,7 @@ run: $(KERNEL_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
 	    $(DISK_ARGS) $(NET) $(USB_ARGS) -serial mon:stdio
 
 gui-run: $(GUI_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
-	$(call uefi_prepare_esp,$(GUI_ELF))
+	$(call uefi_prepare_esp,$(GUI_ELF),$(GUI_LIMINE_RES))
 	$(QEMU) -machine q35 -m 512 \
 	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive format=raw,file=fat:rw:$(BUILD)/esp \
@@ -925,7 +958,7 @@ iso: $(KERNEL_ELF) $(LIMINE_EFI)
 	@echo "готово: $(ISO)"
 
 gui-iso: $(GUI_ELF) $(LIMINE_EFI)
-	$(call uefi_prepare_esp,$(GUI_ELF))
+	$(call uefi_prepare_esp,$(GUI_ELF),$(GUI_LIMINE_RES))
 	python3 tools/mkiso.py $(BUILD)/esp $(BUILD)/proshivkaos_gui.iso
 	@echo "готово: $(BUILD)/proshivkaos_gui.iso"
 
@@ -1126,6 +1159,7 @@ help:
 	@echo "  make clean                     удалить build/"
 	@echo ""
 	@echo "  Разрешение тач-сборки: make ARCH=arm64 touch SCREEN_W=720 SCREEN_H=1440"
+	@echo "  Разрешение GUI:        make gui-run SCREEN_W=1440 SCREEN_H=900   (x86 и x86_64)"
 
 # musl 1.2.6 port: compile backend, build static libc, and link a sample ELF.
 musl-port-check:
