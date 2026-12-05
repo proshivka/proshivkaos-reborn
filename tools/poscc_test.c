@@ -20,8 +20,12 @@ uint64_t hal_time_ms(void) { return 1000u; }
 uint64_t hal_time_us(void) { return 1000000u; }
 void hal_time_delay_ms(uint32_t ms) { (void)ms; }
 void hal_time_rtc(int *y, int *mo, int *d, int *h, int *mi, int *s) {
-    if (y) *y = 2026; if (mo) *mo = 12; if (d) *d = 1;
-    if (h) *h = 12; if (mi) *mi = 0; if (s) *s = 0;
+    if (y) *y = 2026;
+    if (mo) *mo = 12;
+    if (d) *d = 1;
+    if (h) *h = 12;
+    if (mi) *mi = 0;
+    if (s) *s = 0;
 }
 
 static char g_cap[1024];
@@ -102,6 +106,21 @@ int main(void) {
     cap_reset();
     assert(poscc_compile_and_run("/test2.c", 0, NULL) == 0);
     assert(strcmp(g_cap, "HOST") == 0);
+
+    /* 2b. app_uptime_s() из байткода (заглушка hal_time_ms() даёт 1000 мс -> 1 с) */
+    const char *src_up =
+        "int main(void) { return app_uptime_s() == 1 ? 7 : 1; }\n";
+    assert(ramfs_touch("/uptime.c") == 0);
+    assert(ramfs_write("/uptime.c", src_up, strlen(src_up)) == 0);
+    cap_reset();
+    assert(poscc_compile_and_run("/uptime.c", 0, NULL) == 7);
+
+    const char *src_up_cpp =
+        "int main() { return app_uptime_s() == 1 ? 9 : 1; }\n";
+    assert(ramfs_touch("/uptime.cpp") == 0);
+    assert(ramfs_write("/uptime.cpp", src_up_cpp, strlen(src_up_cpp)) == 0);
+    cap_reset();
+    assert(poscxx_compile_and_run("/uptime.cpp", 0, NULL) == 9);
 
     /* 3. Проверка обработки ошибок компиляции и ВМ */
     const char *bad_src = "int main(void) { return unknown_var; }\n";

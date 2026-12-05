@@ -1,78 +1,46 @@
-/* fs/ramfs_persist.c — сохранение RamFS на блочное устройство.
+/* fs/ramfs_persist.c — постоянное хранение RamFS, формат v3.
  *
- * БОЛЬШИЕ ФАЙЛЫ (формат v2). Запись слота по-прежнему хранит первые 4 КиБ
- * файла («окно»), но в заголовке теперь есть карта кластеров: хвост файла
- * лежит в пуле 64-КиБ кластеров, который начинается сразу за слотами.
- * Запись копирует, а не перезаписывает: новый хвост всегда уходит в СВОБОДНЫЕ
- * кластеры, а заголовок новой копии слота (коммит) переключает файл разом.
- * Оборвалось до коммита — файл прежний, а занятые кластеры никем не учтены
- * (занятость считается при монтировании по актуальным копиям слотов).
- * Поэтому перезапись большого файла требует свободного места под ВЕСЬ новый
- * хвост, даже если новый размер такой же, как у старого.
+ * Геометрия v3: 512 записей; у каждого файла первые 16 КиБ хранятся в
+ * inline-окне, а хвост — в пуле кластеров по 1 МиБ (до 256 кластеров / файла).
+ * Верхний лимит файла — 256 МиБ + 16 КиБ, общий пул ограничен 2 ГиБ и размером
+ * диска. Путь занимает до 255 байт вместе с каталогами.
  *
- * Целость: заголовок (с картой) и окно закрыты CRC. Хвост закрыт отдельной
- * CRC в заголовке, но она проверяется только когда монтирование вынуждено
- * откатиться на старую копию слота (новая не сошлась по CRC) — иначе пришлось
- * бы читать все файлы при каждой загрузке. В обычном случае целость хвоста
- * держится на порядке «хвост -> flush -> заголовок -> flush».
+ * Каждый слот имеет две копии. Одна копия состоит из 3 секторов заголовка
+ * (включая карту из 256 кластеров) и 32 секторов inline-окна. Для обновления
+ * большого файла новые кластеры записываются отдельно, затем данные сбрасываются
+ * на диск, затем коммитится заголовок второй копии. Старые кластеры освобождаются
+ * только после успешного коммита. Поэтому случайная запись/усечение большого
+ * файла требует временного свободного места под весь новый хвост.
  *
- * Совместимость: диски v1 монтируются как есть (в v1 карта кластеров в
- * заголовке всегда нулевая, CRC считается так же) и при монтировании
- * обновляются до v2 — переписывается суперблок. Старая прошивка v1 после
- * этого видит «другую геометрию» и диск не трогает. Образ можно увеличить:
- * пул кластеров занимает всё место после слотов и считается по размеру диска.
+ * В формате v3 нет миграции содержимого: валидный суперблок v1/v2 распознаётся
+ * и переформатируется с нуля, как было оговорено для увеличения лимитов. Старые
+ * файлы и каталоги не восстанавливаются. Повреждённые или чужие суперблоки не
+ * затираются; v3 с другой геометрией также не форматируется автоматически.
  *
- * ЗАЧЕМ. RamFS целиком лежит в ОЗУ и исчезает при перезагрузке. Этот слой
- * делает её копию на диске и поднимает при старте. Сам RamFS остаётся
- * кэшем в памяти, каждая запись сквозная (write-through): ramfs_write,
- * touch и mkdir сразу пишут изменившуюся запись на диск. Вызывающий код
- * (shell, терминал, файловый менеджер, редактор) об этом не знает.
- *
- * Это ПЕРЕХОДНЫЙ формат: 48 записей, окно 4 КиБ + до 64 кластеров на файл.
- * Настоящая файловая система придёт позже и заменит его; интерфейс
- * hal_blk.h при этом не изменится.
- *
- * РАСКЛАДКА ДИСКА (сектора по 512 байт):
- *
- *   сектор 0                     суперблок (магия, геометрия, CRC)
- *   сектора 1 ...                48 слотов по 18 секторов; слот i — запись
- *                                RamFS с индексом i; в слоте ДВЕ копии
- *                                по 9 секторов:
- *                                  [заголовок][окно: 8 секторов]
- *   POOL_LBA ...                 (кратно кластеру) пул кластеров по 64 КиБ —
- *                                хвосты больших файлов
- *
- * ПОЧЕМУ ДВЕ КОПИИ. Питание может пропасть посреди записи. Если писать
- * поверх единственной копии, оборванная запись уничтожит и старую версию
- * файла, и новую. Поэтому запись всегда идёт в ДРУГУЮ копию слота, с
- * номером версии (seq) на единицу больше; при старте берётся копия с
- * самым большим seq из тех, у которых сошлась CRC. Оборвалось на середине —
- * CRC новой не сойдётся, и мы откатимся к предыдущей, целой.
- *
- * ПОРЯДОК ЗАПИСИ: данные -> flush -> заголовок (с CRC данных) -> flush.
- * Заголовок — это "коммит": пока он не лёг, копия невидима.
- *
- * ЧУЖИЕ ДИСКИ НЕ ТРОГАЕМ. Диск форматируется, только если его нулевой
- * сектор целиком нулевой (чистый образ). Если там что-то другое — это
- * чужая файловая система или наш формат другой геометрии, и система
- * остаётся в ОЗУ, ничего на диск не записывая. Принудительно очистить
- * образ под QEMU: make disk-reset.
+ * Superblock находится в секторе 0. Далее идут 512 слотов с двумя копиями:
+ * [header: 3 sectors][inline window: 32 sectors]. Пул кластеров начинается
+ * после таблицы слотов, выравнивается по границе 1 МиБ и занимает до 2 ГиБ.
+ * Формат временный: позже его заменит VFS/полноценная дисковая ФС без изменения
+ * интерфейса hal_blk.h.
  */
 #include "ramfs.h"
 #include "hal_blk.h"
 
 #define PS_SB_MAGIC     0x50534642u   /* "BFSP" в little-endian */
 #define PS_SLOT_MAGIC   0x544C5350u   /* "PSLT" */
-#define PS_VERSION      2u
+#define PS_VERSION      3u
 #define PS_VERSION_V1   1u
+#define PS_VERSION_V2   2u
 
 #define CLUSTER_BYTES   RAMFS_CLUSTER_BYTES
 #define CLUSTER_SECTORS (CLUSTER_BYTES / HAL_BLK_SECTOR)
 #define MAX_CLUSTERS    RAMFS_MAX_CLUSTERS
-#define MAX_POOL        8192u         /* кластеров в пуле: до 512 МиБ */
+#define MAX_POOL        2048u         /* кластеров в пуле: до 2 ГиБ */
 
 #define DATA_SECTORS    (RAMFS_MAX_FILE_SIZE / HAL_BLK_SECTOR)
-#define COPY_SECTORS    (1u + DATA_SECTORS)
+#define HEADER_BYTES    (3u * HAL_BLK_SECTOR)
+#define HEADER_SECTORS  (HEADER_BYTES / HAL_BLK_SECTOR)
+#define COPY_SECTORS    (HEADER_SECTORS + DATA_SECTORS)
 #define SLOT_SECTORS    (2u * COPY_SECTORS)
 #define TOTAL_SECTORS   (1u + (uint64_t)RAMFS_MAX_ENTRIES * SLOT_SECTORS)
 /* Пул начинается с границы кластера: выравнивание полезно устройствам. */
@@ -80,6 +48,7 @@
 
 #define F_USED          1u
 #define F_DIR           2u
+#define F_SYMLINK       4u
 
 /* Смещения в секторе-заголовке слота */
 #define H_MAGIC   0
@@ -87,21 +56,22 @@
 #define H_FLAGS   8
 #define H_SIZE    12
 #define H_CRC     16
-#define H_NCL     20      /* v2: сколько кластеров в хвосте (в v1 там нули) */
-#define H_TCRC    24      /* v2: CRC хвоста (0, если хвоста нет)             */
+#define H_NCL     20      /* v3: число кластеров в хвосте */
+#define H_TCRC    24      /* v3: CRC хвоста (0, если хвоста нет)             */
 #define H_PATH    32
 #define H_LEN     (H_PATH + RAMFS_MAX_PATH_LEN)   /* фиксированная часть заголовка */
-#define H_MAP     H_LEN                           /* v2: карта кластеров, u32 на кластер */
+#define H_MAP     H_LEN                           /* v3: карта кластеров, u32 на кластер */
 
-/* CRC слота: по [0, H_MAP + 4*ncl) (поле CRC обнулено) + окно. При ncl == 0
- * это ровно то, что считала v1 — старые слоты читаются без изменений. */
+/* CRC слота v3: по [0, H_MAP + 4*ncl) (поле CRC обнулено) + inline-окно.
+ * В формате v3 карта из 256 кластеров и путь 256 байт помещаются в 3 сектора. */
 
-_Static_assert(H_MAP + MAX_CLUSTERS * 4u <= HAL_BLK_SECTOR, "карта кластеров не помещается в заголовок");
+_Static_assert(H_MAP + MAX_CLUSTERS * 4u <= HEADER_BYTES, "карта кластеров не помещается в заголовок v3");
 _Static_assert(CLUSTER_BYTES % HAL_BLK_SECTOR == 0, "кластер должен быть кратен сектору");
 _Static_assert(RAMFS_MAX_FILE_SIZE % HAL_BLK_SECTOR == 0, "размер файла должен быть кратен сектору");
-_Static_assert(RAMFS_MAX_FILE_SIZE <= 4096, "g_chunk рассчитан на окно до 4 КиБ");
+_Static_assert(RAMFS_MAX_FILE_SIZE % 4096u == 0, "окно RamFS должно быть кратно 4 КиБ");
 
 static uint8_t  g_sec[HAL_BLK_SECTOR];
+static uint8_t  g_hdr[HEADER_BYTES];
 static uint32_t g_seq[RAMFS_MAX_ENTRIES];   /* seq актуальной копии слота      */
 static uint8_t  g_cur[RAMFS_MAX_ENTRIES];   /* какая копия (0/1) актуальна     */
 static int      g_active = 0;               /* пишем ли мы на диск             */
@@ -110,7 +80,7 @@ static uint32_t g_npool  = 0;               /* кластеров в пуле   
 static uint32_t g_nfree  = 0;               /* из них свободных                */
 static uint8_t  g_bm[MAX_POOL / 8];         /* занятость кластеров (1 = занят) */
 static uint32_t g_map[RAMFS_MAX_ENTRIES][MAX_CLUSTERS]; /* карта актуальной копии */
-static uint8_t  g_ncl[RAMFS_MAX_ENTRIES];   /* длина этой карты                */
+static uint16_t g_ncl[RAMFS_MAX_ENTRIES];   /* длина этой карты                */
 static uint8_t  g_chunk[4096];              /* буфер проверки хвоста           */
 static int      g_state  = RAMFS_PERSIST_NONE;
 static unsigned g_errors = 0;
@@ -201,19 +171,20 @@ static void sb_build(uint8_t *s) {
     put32(s + 28, ~crc32_update(0xFFFFFFFFu, s, 28));
 }
 
-/* 1 — суперблок v2, геометрия совпадает; 2 — суперблок v1 (старый диск,
- * геометрия совпадает — обновим до v2); 0 — не наш; -1 — наш, но геометрия
- * другая (сборка с иными лимитами) */
+/* 1 — текущий формат v3; -2 — валидный v1/v2 (разрешено destructive format);
+ * 0 — пустой/чужой или повреждённый; -1 — v3 с другой геометрией. */
 static int sb_check(const uint8_t *s) {
     if (get32(s) != PS_SB_MAGIC) return 0;
     uint32_t ver = get32(s + 4);
 
-    if (ver == PS_VERSION_V1) {                 /* v1: CRC в s+20 по первым 20 байтам */
+    if (ver == PS_VERSION_V1) {
         if (get32(s + 20) != ~crc32_update(0xFFFFFFFFu, s, 20)) return 0;
-        if (get32(s + 8)  != RAMFS_MAX_ENTRIES ||
-            get32(s + 12) != RAMFS_MAX_FILE_SIZE ||
-            get32(s + 16) != RAMFS_MAX_PATH_LEN) return -1;
-        return 2;
+        return -2; /* старый формат: намеренно переформатируем без восстановления */
+    }
+
+    if (ver == PS_VERSION_V2) {
+        if (get32(s + 28) != ~crc32_update(0xFFFFFFFFu, s, 28)) return 0;
+        return -2; /* старый формат v2 также не мигрируется */
     }
 
     if (get32(s + 28) != ~crc32_update(0xFFFFFFFFu, s, 28)) return 0;
@@ -228,12 +199,13 @@ static int sb_check(const uint8_t *s) {
 
 static int format_disk(void) {
     for (size_t i = 0; i < HAL_BLK_SECTOR; i++) g_sec[i] = 0;
+    for (size_t i = 0; i < HEADER_BYTES; i++) g_hdr[i] = 0;
 
     /* Сначала гасим заголовки всех копий, суперблок — последним: если
        форматирование оборвётся, диск останется "чистым" и повторится. */
     for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++)
         for (unsigned c = 0; c < 2; c++)
-            if (hal_blk_write(slot_lba(i, c), 1, g_sec) != 0) return -1;
+            if (hal_blk_write(slot_lba(i, c), HEADER_SECTORS, g_hdr) != 0) return -1;
     if (hal_blk_flush() != 0) return -1;
 
     sb_build(g_sec);
@@ -253,15 +225,15 @@ typedef struct {
 
 static void read_hdr(size_t idx, unsigned copy, hdr_t *h) {
     h->ok = 0;
-    if (hal_blk_read(slot_lba(idx, copy), 1, g_sec) != 0) { g_errors++; return; }
-    if (get32(g_sec + H_MAGIC) != PS_SLOT_MAGIC) return;
+    if (hal_blk_read(slot_lba(idx, copy), HEADER_SECTORS, g_hdr) != 0) { g_errors++; return; }
+    if (get32(g_hdr + H_MAGIC) != PS_SLOT_MAGIC) return;
 
-    h->seq   = get32(g_sec + H_SEQ);
-    h->flags = get32(g_sec + H_FLAGS);
-    h->size  = get32(g_sec + H_SIZE);
-    h->crc   = get32(g_sec + H_CRC);
-    h->ncl   = get32(g_sec + H_NCL);
-    h->tcrc  = get32(g_sec + H_TCRC);
+    h->seq   = get32(g_hdr + H_SEQ);
+    h->flags = get32(g_hdr + H_FLAGS);
+    h->size  = get32(g_hdr + H_SIZE);
+    h->crc   = get32(g_hdr + H_CRC);
+    h->ncl   = get32(g_hdr + H_NCL);
+    h->tcrc  = get32(g_hdr + H_TCRC);
     if (h->size > RAMFS_MAX_BIG_SIZE) return;
     if (!(h->flags & F_USED)) {
         if (h->size != 0 || h->ncl != 0) return;
@@ -271,11 +243,10 @@ static void read_hdr(size_t idx, unsigned copy, hdr_t *h) {
     }
     if ((h->flags & F_DIR) && h->size != 0) return;
 
-    /* Карта обязана быть ровно той длины, что следует из размера: v1 даёт
-       size <= окно и нули в H_NCL — это тоже проходит. */
+    /* Длина карты обязана точно соответствовать размеру файла. */
     if (h->ncl != ncl_for(h->size)) return;
     for (uint32_t k = 0; k < h->ncl; k++) {
-        h->map[k] = get32(g_sec + H_MAP + 4u * k);
+        h->map[k] = get32(g_hdr + H_MAP + 4u * k);
         if (h->map[k] >= g_npool) return;                  /* вне пула */
         for (uint32_t j = 0; j < k; j++)
             if (h->map[j] == h->map[k]) return;            /* кластер дважды */
@@ -283,7 +254,7 @@ static void read_hdr(size_t idx, unsigned copy, hdr_t *h) {
 
     int term = 0;
     for (size_t i = 0; i < RAMFS_MAX_PATH_LEN; i++) {
-        h->path[i] = (char)g_sec[H_PATH + i];
+        h->path[i] = (char)g_hdr[H_PATH + i];
         if (!h->path[i]) { term = 1; break; }
     }
     if (!term || h->path[0] != '/') return;
@@ -314,20 +285,20 @@ static int tail_ok(const hdr_t *h) {
     return ~crc == h->tcrc;
 }
 
-/* Читает окно копии в e->data и сверяет CRC. verify_tail — ещё и хвост
+/* Читает inline-окно копии в e->data и сверяет CRC. verify_tail — ещё и хвост
  * (когда копия выбрана в обход более новой). 1 — копия целая. */
 static int load_copy(size_t idx, unsigned copy, const hdr_t *h, ramfs_file_t *e, int verify_tail) {
     uint32_t wlen = window_len(h->size);
     uint32_t nsec = (wlen + HAL_BLK_SECTOR - 1) / HAL_BLK_SECTOR;
-    if (nsec && hal_blk_read(slot_lba(idx, copy) + 1, nsec, e->data) != 0) {
+    if (nsec && hal_blk_read(slot_lba(idx, copy) + HEADER_SECTORS, nsec, e->data) != 0) {
         g_errors++;
         return 0;
     }
 
     /* Заголовок читаем заново: g_sec мог быть занят чем-то другим. */
-    if (hal_blk_read(slot_lba(idx, copy), 1, g_sec) != 0) { g_errors++; return 0; }
-    put32(g_sec + H_CRC, 0);
-    uint32_t crc = crc32_update(0xFFFFFFFFu, g_sec, H_MAP + 4u * h->ncl);
+    if (hal_blk_read(slot_lba(idx, copy), HEADER_SECTORS, g_hdr) != 0) { g_errors++; return 0; }
+    put32(g_hdr + H_CRC, 0);
+    uint32_t crc = crc32_update(0xFFFFFFFFu, g_hdr, H_MAP + 4u * h->ncl);
     crc = ~crc32_update(crc, e->data, wlen);
     if (crc != h->crc) return 0;
 
@@ -359,6 +330,7 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
             e->used = 0;
             e->size = 0;
             e->is_dir = 0;
+            e->is_symlink = 0;
             e->path[0] = '\0';
             g_seq[idx] = h[c].seq;
             g_cur[idx] = (uint8_t)c;
@@ -368,11 +340,12 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
 
         for (size_t i = 0; i < RAMFS_MAX_PATH_LEN; i++) e->path[i] = h[c].path[i];
         e->is_dir = (h[c].flags & F_DIR) ? 1 : 0;
+        e->is_symlink = (h[c].flags & F_SYMLINK) ? 1 : 0;
         e->size   = h[c].size;
         e->used   = 1;
         g_seq[idx] = h[c].seq;
         g_cur[idx] = (uint8_t)c;
-        g_ncl[idx] = (uint8_t)h[c].ncl;
+        g_ncl[idx] = (uint16_t)h[c].ncl;
         for (uint32_t k = 0; k < h[c].ncl; k++) g_map[idx][k] = h[c].map[k];
         return;
     }
@@ -432,11 +405,14 @@ int ramfs_persist_attach(ramfs_file_t *tbl, size_t n) {
     if (hal_blk_read(0, 1, g_sec) != 0) { g_state = RAMFS_PERSIST_ERROR; return 0; }
 
     int sb = sb_check(g_sec);
-    if (sb < 0) { g_state = RAMFS_PERSIST_BAD_GEOMETRY; return 0; }
+    if (sb == -1) { g_state = RAMFS_PERSIST_BAD_GEOMETRY; return 0; }
 
-    if (sb == 0) {
-        if (!sector_is_zero(g_sec)) { g_state = RAMFS_PERSIST_FOREIGN; return 0; }
-        if (format_disk() != 0)     { g_state = RAMFS_PERSIST_ERROR;   return 0; }
+    if (sb == 0 || sb == -2) {
+        /* Нулевой сектор = чистый образ. Валидный v1/v2 = старый формат,
+           который пользователь разрешил потерять: форматируем v3 с нуля.
+           Невалидный/чужой суперблок никогда не затираем. */
+        if (sb == 0 && !sector_is_zero(g_sec)) { g_state = RAMFS_PERSIST_FOREIGN; return 0; }
+        if (format_disk() != 0) { g_state = RAMFS_PERSIST_ERROR; return 0; }
         for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) { g_seq[i] = 0; g_cur[i] = 1; }
         g_nfree  = g_npool;
         g_big    = g_npool > 0;
@@ -445,15 +421,7 @@ int ramfs_persist_attach(ramfs_file_t *tbl, size_t n) {
         return 0;                       /* дерево пусто — заводим по умолчанию */
     }
 
-    if (sb == 2) {
-        /* Диск v1: слоты читаются как есть. Суперблок переписываем на v2,
-           чтобы старая прошивка не стала затирать слоты, не понимая карту.
-           Не вышло — монтируем, но хвосты на диск не кладём. */
-        sb_build(g_sec);
-        if (hal_blk_write(0, 1, g_sec) == 0 && hal_blk_flush() == 0) sb = 1;
-        else g_errors++;
-    }
-    g_big = (sb == 1) && g_npool > 0;
+    g_big = g_npool > 0;
 
     for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) load_slot(i, &tbl[i]);
     build_bitmap(tbl);
@@ -471,29 +439,29 @@ static int commit(size_t idx, const ramfs_file_t *e, uint32_t size, const uint8_
     uint64_t lba  = slot_lba(idx, copy);
     uint32_t seq  = g_seq[idx] + 1;
 
-    for (size_t i = 0; i < HAL_BLK_SECTOR; i++) g_sec[i] = 0;
-    put32(g_sec + H_MAGIC, PS_SLOT_MAGIC);
-    put32(g_sec + H_SEQ,   seq);
-    put32(g_sec + H_FLAGS, (e->used ? F_USED : 0) | (e->is_dir ? F_DIR : 0));
-    put32(g_sec + H_SIZE,  size);
-    put32(g_sec + H_CRC,   0);
-    put32(g_sec + H_NCL,   ncl);
-    put32(g_sec + H_TCRC,  tcrc);
+    for (size_t i = 0; i < HEADER_BYTES; i++) g_hdr[i] = 0;
+    put32(g_hdr + H_MAGIC, PS_SLOT_MAGIC);
+    put32(g_hdr + H_SEQ,   seq);
+    put32(g_hdr + H_FLAGS, (e->used ? F_USED : 0) | (e->is_dir ? F_DIR : 0) | (e->is_symlink ? F_SYMLINK : 0));
+    put32(g_hdr + H_SIZE,  size);
+    put32(g_hdr + H_CRC,   0);
+    put32(g_hdr + H_NCL,   ncl);
+    put32(g_hdr + H_TCRC,  tcrc);
     for (size_t i = 0; i < RAMFS_MAX_PATH_LEN && e->path[i]; i++)
-        g_sec[H_PATH + i] = (uint8_t)e->path[i];
-    for (uint32_t k = 0; k < ncl; k++) put32(g_sec + H_MAP + 4u * k, map[k]);
+        g_hdr[H_PATH + i] = (uint8_t)e->path[i];
+    for (uint32_t k = 0; k < ncl; k++) put32(g_hdr + H_MAP + 4u * k, map[k]);
 
-    uint32_t crc = crc32_update(0xFFFFFFFFu, g_sec, H_MAP + 4u * ncl);
+    uint32_t crc = crc32_update(0xFFFFFFFFu, g_hdr, H_MAP + 4u * ncl);
     crc = ~crc32_update(crc, win, window_len(size));
-    put32(g_sec + H_CRC, crc);
+    put32(g_hdr + H_CRC, crc);
 
-    if (hal_blk_write(lba, 1, g_sec) != 0) { g_errors++; return -1; }
+    if (hal_blk_write(lba, HEADER_SECTORS, g_hdr) != 0) { g_errors++; return -1; }
     if (hal_blk_flush() != 0) { g_errors++; return -1; }
 
     /* Коммит прошёл: старые кластеры свободны, карта и номер копии новые. */
     release_clusters(g_map[idx], g_ncl[idx]);
     for (uint32_t k = 0; k < ncl; k++) g_map[idx][k] = map[k];
-    g_ncl[idx] = (uint8_t)ncl;
+    g_ncl[idx] = (uint16_t)ncl;
     g_cur[idx] = (uint8_t)copy;
     g_seq[idx] = seq;
     return 0;
@@ -504,14 +472,13 @@ void ramfs_persist_save(const ramfs_file_t *tbl, size_t idx) {
     const ramfs_file_t *e = &tbl[idx];
 
     uint32_t size = e->is_dir ? 0 : (uint32_t)e->size;
-    if (size > RAMFS_MAX_FILE_SIZE) return;     /* большой файл — только через write_big */
+    if (size > RAMFS_MAX_FILE_SIZE) return;     /* большие файлы обновляются через write_big/rewrite */
     uint32_t nsec = (size + HAL_BLK_SECTOR - 1) / HAL_BLK_SECTOR;
 
-    /* 1. Окно. Пишем целыми секторами прямо из e->data: массив на
-          4096 байт, хвост последнего сектора — просто мусор после size,
-          в CRC он не входит. */
+    /* 1. Inline-окно. Пишем целыми секторами прямо из e->data; байты
+          за EOF в CRC не входят. */
     unsigned copy = (unsigned)(g_cur[idx] ^ 1u);
-    if (nsec && hal_blk_write(slot_lba(idx, copy) + 1, nsec, e->data) != 0) { g_errors++; return; }
+    if (nsec && hal_blk_write(slot_lba(idx, copy) + HEADER_SECTORS, nsec, e->data) != 0) { g_errors++; return; }
     if (hal_blk_flush() != 0 && nsec) { g_errors++; return; }
 
     /* 2. Заголовок — коммит (заодно освобождает хвост, если файл усох). */
@@ -557,7 +524,7 @@ int ramfs_persist_write_big(ramfs_file_t *tbl, size_t idx, const uint8_t *data, 
     unsigned copy = (unsigned)(g_cur[idx] ^ 1u);
 
     /* Окно -> хвост -> flush -> заголовок (в commit). */
-    if (hal_blk_write(slot_lba(idx, copy) + 1, DATA_SECTORS, data) != 0 ||
+    if (hal_blk_write(slot_lba(idx, copy) + HEADER_SECTORS, DATA_SECTORS, data) != 0 ||
         write_tail(nm, ncl, data + RAMFS_MAX_FILE_SIZE, tail) != 0 ||
         hal_blk_flush() != 0) {
         g_errors++;
@@ -572,6 +539,251 @@ int ramfs_persist_write_big(ramfs_file_t *tbl, size_t idx, const uint8_t *data, 
         return -1;
     }
     return 0;
+}
+
+/* Атомарная потоковая модификация файла без буфера размером со весь файл.
+ * Старые кластеры остаются заняты до коммита новой карты; поэтому во время
+ * перезаписи нужно место под новую версию хвоста целиком (copy-on-write). */
+int ramfs_persist_rewrite(ramfs_file_t *tbl, size_t idx,
+                          size_t write_off, const void *write_buf, size_t write_len,
+                          size_t new_size) {
+    if (!g_active || !g_big || idx >= RAMFS_MAX_ENTRIES) return -2;
+    ramfs_file_t *e = &tbl[idx];
+    if (!e->used || e->is_dir) return -1;
+    if (new_size > RAMFS_MAX_BIG_SIZE || write_off > new_size ||
+        write_len > new_size - write_off || (write_len && !write_buf)) return -2;
+
+    uint32_t old_size = (uint32_t)e->size;
+    uint32_t size = (uint32_t)new_size;
+    uint32_t ncl = ncl_for(size);
+    if (ncl > g_nfree) return -2;
+
+    uint32_t nm[MAX_CLUSTERS];
+    if (ncl) alloc_clusters(nm, ncl);
+
+    /* Подготавливаем новое inline-окно. Вся область за старым EOF — нули,
+       включая разрежённый промежуток при записи с большим offset. */
+    static uint8_t new_window[RAMFS_MAX_FILE_SIZE];
+    size_t old_win = window_len(old_size);
+    for (size_t i = 0; i < RAMFS_MAX_FILE_SIZE; i++)
+        new_window[i] = i < old_win ? e->data[i] : 0;
+
+    size_t win_len = window_len(size);
+    if (write_len && write_off < win_len) {
+        size_t end = write_off + write_len;
+        if (end > win_len) end = win_len;
+        const uint8_t *src = (const uint8_t *)write_buf;
+        for (size_t i = write_off; i < end; i++)
+            new_window[i] = src[i - write_off];
+    }
+    if (size < RAMFS_MAX_FILE_SIZE)
+        for (size_t i = size; i < RAMFS_MAX_FILE_SIZE; i++) new_window[i] = 0;
+
+    /* Переносим/изменяем хвост кусками по 4 КиБ. В памяти одновременно
+       находятся только одно окно и один небольшой секторный буфер. */
+    uint32_t tail_len = size > RAMFS_MAX_FILE_SIZE ? size - RAMFS_MAX_FILE_SIZE : 0;
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t tail_pos = 0;
+    for (uint32_t k = 0; k < ncl; k++) {
+        uint32_t cluster_used = tail_len - tail_pos;
+        if (cluster_used > CLUSTER_BYTES) cluster_used = CLUSTER_BYTES;
+        for (uint32_t in_cl = 0; in_cl < cluster_used; in_cl += sizeof g_chunk) {
+            uint32_t n = cluster_used - in_cl;
+            if (n > sizeof g_chunk) n = sizeof g_chunk;
+            for (uint32_t j = 0; j < sizeof g_chunk; j++) g_chunk[j] = 0;
+
+            uint32_t file_off = RAMFS_MAX_FILE_SIZE + tail_pos + in_cl;
+            if (file_off < old_size) {
+                uint32_t old_n = old_size - file_off;
+                if (old_n > n) old_n = n;
+                if (old_n && ramfs_persist_read_tail(idx,
+                        (size_t)(file_off - RAMFS_MAX_FILE_SIZE), g_chunk, old_n) != 0) {
+                    release_clusters(nm, ncl);
+                    return -1;
+                }
+            }
+
+            /* Накладываем пересечение текущего чанка с write(). */
+            size_t chunk_start = file_off;
+            size_t chunk_end = chunk_start + n;
+            size_t wr_start = write_off;
+            size_t wr_end = write_off + write_len;
+            size_t lo = chunk_start > wr_start ? chunk_start : wr_start;
+            size_t hi = chunk_end < wr_end ? chunk_end : wr_end;
+            if (lo < hi) {
+                const uint8_t *src = (const uint8_t *)write_buf;
+                for (size_t pos = lo; pos < hi; pos++)
+                    g_chunk[pos - chunk_start] = src[pos - wr_start];
+            }
+
+            crc = crc32_update(crc, g_chunk, n);
+            uint32_t nsec = (n + HAL_BLK_SECTOR - 1u) / HAL_BLK_SECTOR;
+            if (nsec && hal_blk_write(cluster_lba(nm[k]) + in_cl / HAL_BLK_SECTOR,
+                                      nsec, g_chunk) != 0) {
+                g_errors++;
+                release_clusters(nm, ncl);
+                return -1;
+            }
+        }
+        tail_pos += cluster_used;
+    }
+    uint32_t tcrc = tail_len ? ~crc : 0;
+
+    /* Новое окно пишется в неактивную копию, затем flush, затем заголовок-коммит. */
+    unsigned copy = (unsigned)(g_cur[idx] ^ 1u);
+    uint32_t nsec = (win_len + HAL_BLK_SECTOR - 1u) / HAL_BLK_SECTOR;
+    if (nsec && hal_blk_write(slot_lba(idx, copy) + HEADER_SECTORS,
+                              nsec, new_window) != 0) {
+        g_errors++;
+        release_clusters(nm, ncl);
+        return -1;
+    }
+    if (hal_blk_flush() != 0) {
+        g_errors++;
+        release_clusters(nm, ncl);
+        return -1;
+    }
+    if (commit(idx, e, size, new_window, ncl ? nm : NULL, ncl, tcrc) != 0)
+        return -1; /* после неясного commit новые кластеры не освобождаем */
+
+    for (size_t i = 0; i < RAMFS_MAX_FILE_SIZE; i++) e->data[i] = new_window[i];
+    e->size = size;
+    return 0;
+}
+
+/* ---------------- Потоковая запись ----------------
+ * ramfs_stream_* зовёт эти функции, когда диск подключён. Данные приходят
+ * по порядку: окно копируется в e->data, хвост сразу ложится в новые
+ * кластеры. Заголовок коммитится один раз в конце, поэтому запись архива
+ * стоит O(n) дисковых операций, а не O(n^2), как rewrite на каждый чанк. */
+static int      g_st_active;
+static int      g_st_commit_tried;
+static size_t   g_st_idx;
+static uint32_t g_st_size;
+static uint32_t g_st_tail_pos;
+static uint32_t g_st_ncl;
+static uint32_t g_st_map[MAX_CLUSTERS];
+static uint32_t g_st_tcrc;
+static uint8_t  g_st_sec[HAL_BLK_SECTOR];
+static uint32_t g_st_sec_used;
+
+int ramfs_persist_stream_begin(ramfs_file_t *tbl, size_t idx) {
+    if (!g_active || !g_big || idx >= RAMFS_MAX_ENTRIES) return -2;
+    ramfs_file_t *e = &tbl[idx];
+    if (!e->used || e->is_dir || e->is_symlink) return -1;
+
+    g_st_active       = 1;
+    g_st_commit_tried = 0;
+    g_st_idx          = idx;
+    g_st_size         = 0;
+    g_st_tail_pos     = 0;
+    g_st_ncl          = 0;
+    g_st_tcrc         = 0xFFFFFFFFu;
+    g_st_sec_used     = 0;
+    return 0;
+}
+
+/* Хвост: пишем целыми секторами по мере заполнения буфера. Границы
+ * кластеров кратны сектору, поэтому сектор никогда не пересекает два
+ * кластера. */
+static int st_write_tail(const uint8_t *p, size_t len) {
+    while (len) {
+        uint32_t in_cl = g_st_tail_pos % CLUSTER_BYTES;
+        if (in_cl == 0) {
+            if (g_st_ncl >= MAX_CLUSTERS || g_nfree == 0) return -2;
+            uint32_t c;
+            alloc_clusters(&c, 1);
+            g_st_map[g_st_ncl++] = c;
+        }
+
+        uint32_t room = CLUSTER_BYTES - in_cl;
+        size_t n = len < room ? len : (size_t)room;
+        while (n) {
+            uint32_t sec_room = HAL_BLK_SECTOR - g_st_sec_used;
+            uint32_t take = n < sec_room ? (uint32_t)n : sec_room;
+            for (uint32_t i = 0; i < take; i++) g_st_sec[g_st_sec_used + i] = p[i];
+            g_st_tcrc = crc32_update(g_st_tcrc, p, take);
+            g_st_sec_used += take;
+            g_st_tail_pos += take;
+            p += take;
+            n -= take;
+            len -= take;
+
+            if (g_st_sec_used == HAL_BLK_SECTOR) {
+                uint32_t pos = g_st_tail_pos - HAL_BLK_SECTOR;
+                uint32_t cl  = pos / CLUSTER_BYTES;
+                uint32_t sec = (pos % CLUSTER_BYTES) / HAL_BLK_SECTOR;
+                if (hal_blk_write(cluster_lba(g_st_map[cl]) + sec, 1, g_st_sec) != 0) {
+                    g_errors++;
+                    return -1;
+                }
+                g_st_sec_used = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+int ramfs_persist_stream_write(ramfs_file_t *tbl, const uint8_t *data, size_t len) {
+    if (!g_st_active || !data) return -1;
+    ramfs_file_t *e = &tbl[g_st_idx];
+
+    if (g_st_size < RAMFS_MAX_FILE_SIZE) {
+        size_t room = RAMFS_MAX_FILE_SIZE - g_st_size;
+        size_t n = len < room ? len : room;
+        for (size_t i = 0; i < n; i++) e->data[g_st_size + i] = data[i];
+        g_st_size += (uint32_t)n;
+        data += n;
+        len -= n;
+    }
+    if (!len) return 0;
+    if (st_write_tail(data, len) != 0) return -1;
+    g_st_size += (uint32_t)len;
+    return 0;
+}
+
+int ramfs_persist_stream_end(ramfs_file_t *tbl, size_t idx) {
+    if (!g_st_active || idx != g_st_idx) return -1;
+    ramfs_file_t *e = &tbl[idx];
+
+    if (g_st_sec_used) {
+        for (uint32_t i = g_st_sec_used; i < HAL_BLK_SECTOR; i++) g_st_sec[i] = 0;
+        uint32_t pos = g_st_tail_pos - g_st_sec_used;
+        uint32_t cl  = pos / CLUSTER_BYTES;
+        uint32_t sec = (pos % CLUSTER_BYTES) / HAL_BLK_SECTOR;
+        if (hal_blk_write(cluster_lba(g_st_map[cl]) + sec, 1, g_st_sec) != 0) {
+            g_errors++;
+            g_st_active = 0;
+            release_clusters(g_st_map, g_st_ncl);
+            return -1;
+        }
+        g_st_sec_used = 0;
+    }
+    if (hal_blk_flush() != 0) {
+        g_errors++;
+        g_st_active = 0;
+        release_clusters(g_st_map, g_st_ncl);
+        return -1;
+    }
+
+    uint32_t tcrc = g_st_ncl ? ~g_st_tcrc : 0;
+    g_st_commit_tried = 1;
+    if (commit(idx, e, g_st_size, e->data, g_st_ncl ? g_st_map : NULL,
+               g_st_ncl, tcrc) != 0) {
+        /* Заголовок мог всё же лечь на диск — кластеры не освобождаем. */
+        g_st_active = 0;
+        return -1;
+    }
+
+    e->size = g_st_size;
+    g_st_active = 0;
+    return 0;
+}
+
+void ramfs_persist_stream_abort(void) {
+    if (!g_st_active) return;
+    if (!g_st_commit_tried) release_clusters(g_st_map, g_st_ncl);
+    g_st_active = 0;
 }
 
 int ramfs_persist_read_tail(size_t idx, size_t off, void *buf, size_t len) {

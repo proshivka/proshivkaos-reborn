@@ -416,6 +416,7 @@ static void gui_step(void) {
             if (r == SETTINGS_RES_320x200) apply_resolution(320, 200);
             else if (r == SETTINGS_RES_640x480) apply_resolution(640, 480);
             else if (r == SETTINGS_RES_800x600) apply_resolution(800, 600);
+            else if (r == SETTINGS_RES_1440x900) apply_resolution(1440, 900);
             else if (r == SETTINGS_RES_1920x1080) apply_resolution(1920, 1080);
             else if (r == SETTINGS_WALLPAPER) desktop_wallpaper = 1;
             else if (r == SETTINGS_COLOR_CHANGED) desktop_wallpaper = 0;
@@ -562,6 +563,11 @@ static int net_pump_cb(void) {
 
 void gui_main(void) {
     hal_gfx_init();
+#if defined(PROSHIVKA_GUI_W) && defined(PROSHIVKA_GUI_H)
+    /* Стартовое разрешение из `make gui-run SCREEN_W=.. SCREEN_H=..`. Если режим
+     * недоступен (нет VBE, Limine дал экран меньше), остаёмся на текущем. */
+    hal_gfx_set_resolution(PROSHIVKA_GUI_W, PROSHIVKA_GUI_H);
+#endif
     mouse_init();
 
     screen_w = hal_gfx_width();

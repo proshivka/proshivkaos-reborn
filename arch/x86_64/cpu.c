@@ -12,6 +12,7 @@
 #include "hal.h"
 #include "hal_time.h"
 #include "limine.h"
+#include "../x86/ports.h"
 
 void serial_init(void);
 void serial_write(const char *s);
@@ -81,6 +82,30 @@ void *x86_64_get_rsdp(void) {
 
 const struct limine_memmap_response *x86_64_get_memmap(void) {
     return memmap_request.response;
+}
+
+/* Физическая память по карте Limine. В «всего» входит вся описанная память
+ * (включая зарезервированную прошивкой), в «доступно» — только usable. */
+uint64_t hal_mem_phys_total(void) {
+    const struct limine_memmap_response *m = memmap_request.response;
+    if (!m || !m->entries) return 0;
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < m->entry_count; i++) {
+        const struct limine_memmap_entry *e = m->entries[i];
+        if (e) total += e->length;
+    }
+    return total;
+}
+
+uint64_t hal_mem_phys_avail(void) {
+    const struct limine_memmap_response *m = memmap_request.response;
+    if (!m || !m->entries) return 0;
+    uint64_t usable = 0;
+    for (uint64_t i = 0; i < m->entry_count; i++) {
+        const struct limine_memmap_entry *e = m->entries[i];
+        if (e && e->type == LIMINE_MEMMAP_USABLE) usable += e->length;
+    }
+    return usable;
 }
 
 uint64_t x86_64_virt_to_phys(const void *v) {
@@ -168,22 +193,60 @@ volatile void *x86_64_map_mmio(uint64_t phys, size_t size) {
     return (volatile void *)(hhdm + phys);
 }
 
-/* ---- 64-битная GDT ----------------------------------------------------- */
+/* ---- GDT, TSS and IDT for kernel + user mode ------------------------- */
 struct gdt_ptr {
     uint16_t limit;
     uint64_t base;
 } __attribute__((packed));
 
-static uint64_t g_gdt[3];
+struct tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist1;
+    uint64_t ist2;
+    uint64_t ist3;
+    uint64_t ist4;
+    uint64_t ist5;
+    uint64_t ist6;
+    uint64_t ist7;
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct tss64) == 104, "x86_64 TSS must be 104 bytes");
+
+static uint64_t g_gdt[7];
 static struct gdt_ptr g_gdtr;
+static struct tss64 g_tss;
+static uint8_t g_user_transition_stack[16384] __attribute__((aligned(16)));
 
 static void gdt_init(void) {
     g_gdt[0] = 0x0000000000000000ULL; /* Null */
-    g_gdt[1] = 0x00AF9A000000FFFFULL; /* 64-bit Kernel Code (0x08) */
-    g_gdt[2] = 0x00CF92000000FFFFULL; /* 64-bit Kernel Data (0x10) */
+    g_gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: ring-0 64-bit code */
+    g_gdt[2] = 0x00CF92000000FFFFULL; /* 0x10: ring-0 data */
+    g_gdt[3] = 0x00CFF2000000FFFFULL; /* 0x18: ring-3 data, RPL=3 -> 0x1b */
+    g_gdt[4] = 0x00AFFA000000FFFFULL; /* 0x20: ring-3 64-bit code, RPL=3 -> 0x23 */
 
-    g_gdtr.limit = sizeof(g_gdt) - 1;
-    g_gdtr.base  = (uint64_t)&g_gdt[0];
+    for (size_t i = 0; i < sizeof(g_tss); i++)
+        ((uint8_t *)&g_tss)[i] = 0;
+    g_tss.rsp0 = (uint64_t)(g_user_transition_stack + sizeof(g_user_transition_stack));
+    g_tss.iomap_base = sizeof(g_tss); /* no user I/O bitmap: IN/OUT remain denied */
+
+    uint64_t base = (uint64_t)&g_tss;
+    uint64_t limit = sizeof(g_tss) - 1u;
+    g_gdt[5] = (limit & 0xFFFFULL) |
+               ((base & 0xFFFFFFULL) << 16) |
+               (0x89ULL << 40) | /* present, DPL0, available 64-bit TSS */
+               (((limit >> 16) & 0xFULL) << 48) |
+               (((base >> 24) & 0xFFULL) << 56);
+    g_gdt[6] = base >> 32;
+
+    g_gdtr.limit = sizeof(g_gdt) - 1u;
+    g_gdtr.base = (uint64_t)&g_gdt[0];
 
     __asm__ volatile (
         "lgdt %0\n\t"
@@ -198,18 +261,16 @@ static void gdt_init(void) {
         "movw %%ax, %%fs\n\t"
         "movw %%ax, %%gs\n\t"
         "movw %%ax, %%ss\n\t"
-        :
-        : "m"(g_gdtr)
-        : "rax", "memory"
-    );
+        "movw $0x28, %%ax\n\t"
+        "ltr %%ax\n\t"
+        : : "m"(g_gdtr) : "rax", "memory");
 }
 
-/* ---- Минимальная 64-битная IDT (перехват исключений CPU) --------------- */
 struct idt_entry {
     uint16_t offset_lo;
     uint16_t selector;
-    uint8_t  ist;
-    uint8_t  type_attr;
+    uint8_t ist;
+    uint8_t type_attr;
     uint16_t offset_mid;
     uint32_t offset_hi;
     uint32_t zero;
@@ -221,32 +282,34 @@ struct idt_ptr {
 } __attribute__((packed));
 
 static struct idt_entry g_idt[256];
-static struct idt_ptr   g_idtr;
+static struct idt_ptr g_idtr;
 
-__attribute__((interrupt))
-static void idt_default_exc_handler(void *frame) {
-    (void)frame;
-    serial_write("\n[x86_64] CPU EXCEPTION! Halting.\n");
-    for (;;) __asm__ volatile ("cli; hlt");
-}
+extern void (*x86_64_isr_stub_table[32])(void);
+extern void x86_64_int80_entry(void);
+extern void x86_64_timer_irq_entry(void);
 
-static void idt_set_gate(int vec, uint64_t handler) {
-    g_idt[vec].offset_lo  = (uint16_t)(handler & 0xFFFF);
-    g_idt[vec].selector   = 0x08;
-    g_idt[vec].ist        = 0;
-    g_idt[vec].type_attr  = 0x8E; /* Present, DPL=0, Interrupt Gate */
-    g_idt[vec].offset_mid = (uint16_t)((handler >> 16) & 0xFFFF);
-    g_idt[vec].offset_hi  = (uint32_t)((handler >> 32) & 0xFFFFFFFF);
-    g_idt[vec].zero       = 0;
+static void idt_set_gate(int vector, uint64_t handler, uint8_t type_attr) {
+    g_idt[vector].offset_lo = (uint16_t)(handler & 0xFFFFu);
+    g_idt[vector].selector = 0x08;
+    g_idt[vector].ist = 0;
+    g_idt[vector].type_attr = type_attr;
+    g_idt[vector].offset_mid = (uint16_t)((handler >> 16) & 0xFFFFu);
+    g_idt[vector].offset_hi = (uint32_t)(handler >> 32);
+    g_idt[vector].zero = 0;
 }
 
 static void idt_init(void) {
     for (int i = 0; i < 32; i++)
-        idt_set_gate(i, (uint64_t)idt_default_exc_handler);
+        idt_set_gate(i, (uint64_t)x86_64_isr_stub_table[i], 0x8E);
 
-    g_idtr.limit = sizeof(g_idt) - 1;
-    g_idtr.base  = (uint64_t)&g_idt[0];
-    __asm__ volatile ("lidt %0" : : "m"(g_idtr));
+    /* Legacy PIC IRQ0 is remapped to vector 0x20. */
+    idt_set_gate(0x20, (uint64_t)x86_64_timer_irq_entry, 0x8E);
+    /* DPL3 interrupt gate: user programs can invoke int 0x80. */
+    idt_set_gate(0x80, (uint64_t)x86_64_int80_entry, 0xEE);
+
+    g_idtr.limit = sizeof(g_idt) - 1u;
+    g_idtr.base = (uint64_t)&g_idt[0];
+    __asm__ volatile ("lidt %0" : : "m"(g_idtr) : "memory");
 }
 
 /* ---- HAL-функции ------------------------------------------------------- */
@@ -291,11 +354,42 @@ void hal_debug_boot_done(void) { }
 void hal_debug_activity(int what) { (void)what; }
 void hal_parallel(void (*fn)(void *arg, int part, int parts), void *arg) { fn(arg, 0, 1); }
 
+static void pic_remap_and_enable_pit(void) {
+    /* Remap both 8259 PICs away from CPU exception vectors. */
+    uint8_t master = inb(0x21), slave = inb(0xA1);
+    outb(0x20, 0x11); outb(0xA0, 0x11);
+    outb(0x21, 0x20); outb(0xA1, 0x28);
+    outb(0x21, 0x04); outb(0xA1, 0x02);
+    outb(0x21, 0x01); outb(0xA1, 0x01);
+    (void)master; (void)slave;
+    /* PIT channel 0: periodic 100 Hz tick. */
+    uint16_t divisor = (uint16_t)(1193182u / 100u);
+    outb(0x43, 0x36);
+    outb(0x40, (uint8_t)(divisor & 0xff));
+    outb(0x40, (uint8_t)(divisor >> 8));
+    /* Enable IRQ0 only; mask every other legacy IRQ for now. */
+    outb(0x21, 0xFE);
+    outb(0xA1, 0xFF);
+}
+
+static void x86_64_enable_fpu_sse(void) {
+    uint64_t cr0, cr4;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~(((uint64_t)1u << 2) | ((uint64_t)1u << 3)); /* EM = 0, TS = 0 */
+    cr0 |= ((uint64_t)1u << 1) | ((uint64_t)1u << 5); /* MP, NE */
+    __asm__ volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= ((uint64_t)1u << 9) | ((uint64_t)1u << 10); /* OSFXSR, OSXMMEXCPT */
+    __asm__ volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    __asm__ volatile("fninit" ::: "memory");
+}
+
 void hal_arch_init(void *boot_info) {
     (void)boot_info;
     serial_init();
     gdt_init();
     idt_init();
+    x86_64_enable_fpu_sse();
 
     if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
         serial_write("[x86_64] Limine base revision not supported!\n");
@@ -303,6 +397,7 @@ void hal_arch_init(void *boot_info) {
     }
 
     hal_time_init();
+    pic_remap_and_enable_pit();
     xhci_init();
 }
 

@@ -1,0 +1,3 @@
+[workspace]
+additional_dir = [ "/Users/wiros/proshivkaOS-pkg/docs", "/Users/wiros/proshivkaOS-pkg", "/Users/wiros/proshivkaos-reborn/", "/Users/wiros/cppfetch/" ]
+
