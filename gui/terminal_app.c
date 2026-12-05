@@ -8,6 +8,7 @@
 #include "editor.h"
 #include "sh.h"
 #include "buildsys.h"
+#include "zip.h"
 
 static void term_ed_get_size(void *ctx, int *r, int *c) {
     terminal_app_t *app = (terminal_app_t *)ctx;
@@ -655,6 +656,53 @@ static int exec_command(terminal_app_t *app, char *line) {
         }
         term_unbind_console(&prev);
 
+    } else if (str_eq(argv[0], "zip")) {
+        int i = 1, recursive = 0;
+        if (i < argc && str_eq(argv[i], "-r")) { recursive = 1; i++; }
+        if (argc - i < 2) {
+            print_error(app, "использование: zip [-r] <архив.zip> <файл|каталог...>");
+            return 2;
+        }
+        static char z_archive[RAMFS_MAX_PATH_LEN];
+        static char z_resolved[TERM_MAX_ARGS][RAMFS_MAX_PATH_LEN];
+        const char *z_paths[TERM_MAX_ARGS];
+        const char *z_names[TERM_MAX_ARGS];
+        resolve_path(app, argv[i], z_archive, sizeof(z_archive));
+        int count = 0;
+        for (int k = i + 1; k < argc && count < TERM_MAX_ARGS; k++) {
+            resolve_path(app, argv[k], z_resolved[count], sizeof(z_resolved[count]));
+            z_paths[count] = z_resolved[count];
+            z_names[count] = argv[k];
+            count++;
+        }
+        pos_console_ops_t prev;
+        term_bind_console(app, &prev);
+        gconsole_putc(&app->console, '\n');
+        zip_create(z_archive, count, z_paths, z_names, recursive);
+        term_unbind_console(&prev);
+
+    } else if (str_eq(argv[0], "unzip")) {
+        int list_only = 0, overwrite = 0, i = 1;
+        while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+            if (str_eq(argv[i], "-l"))      list_only = 1;
+            else if (str_eq(argv[i], "-o")) overwrite = 1;
+            else break;
+            i++;
+        }
+        if (i >= argc) {
+            print_error(app, "использование: unzip [-l] [-o] <архив.zip> [каталог]");
+            return 2;
+        }
+        static char z_archive[RAMFS_MAX_PATH_LEN];
+        static char z_dest[RAMFS_MAX_PATH_LEN];
+        resolve_path(app, argv[i], z_archive, sizeof(z_archive));
+        resolve_path(app, i + 1 < argc ? argv[i + 1] : ".", z_dest, sizeof(z_dest));
+        pos_console_ops_t prev;
+        term_bind_console(app, &prev);
+        gconsole_putc(&app->console, '\n');
+        unzip_extract(z_archive, z_dest, list_only, overwrite);
+        term_unbind_console(&prev);
+
     } else if (str_eq(argv[0], "run")) {
         if (argc < 2) {
             print_error(app, "использование: run <программа|файл.pbin> [аргументы...]");
@@ -705,6 +753,7 @@ static int exec_command(terminal_app_t *app, char *line) {
     } else if (str_eq(argv[0], "help")) {
         gconsole_write(&app->console, "\nls cd pwd mkdir cat touch rm mv edit echo");
         gconsole_write(&app->console, "\nclear date uptime neofetch df fsinfo apps cc pkg run sh cmake ninja help");
+        gconsole_write(&app->console, "\nzip unzip");
         if (ext_help) {
             gconsole_putc(&app->console, '\n');
             gconsole_write(&app->console, ext_help);
@@ -834,9 +883,10 @@ void terminal_app_init_colors(terminal_app_t *app, const gui_window_t *win,
 static const char *const TERM_CMDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "clear",
     "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "c++", "cxx", "g++", "pkg", "run", "sh", "cmake", "ninja", "help",
+    "zip", "unzip",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
-#define TERM_LOCAL_CMD_COUNT 27
+#define TERM_LOCAL_CMD_COUNT 29
 #define TERM_ALL_CMD_COUNT   (sizeof(TERM_CMDS) / sizeof(TERM_CMDS[0]))
 
 static const char *const TERM_FILE_CMDS[] = { "ls", "cd", "cat", "edit", "touch", "mkdir" };

@@ -20,3 +20,18 @@ build/
 .vscode/
 .idea/
 __pycache__/
+
+# ports/: в репозиторий идут только скрипты, патчи и конфиги.
+# Всё остальное — скачанные исходники и результаты сборки, они
+# воспроизводятся командами make toolchain-build / musl-build и т.д.
+ports/toolchain/musl-cross-make/build/
+ports/toolchain/musl-cross-make/output/
+ports/toolchain/musl-cross-make/sources/
+ports/toolchain/musl-cross-make/*.orig/
+ports/toolchain/toolchain.path
+ports/musl/build-x86_64/
+ports/musl/install-x86_64/
+ports/cxxabi/build/
+ports/gcc-runtime/build/
+ports/libstdcxx/build-x86_64/
+ports/libstdcxx/libstdc++.a

@@ -13,9 +13,9 @@
 #include <stdint.h>   /* freestanding header, идёт с компилятором, не с libc */
 #include <stddef.h>   /* size_t — тоже freestanding */
 
-/* Версия и кодовое имя системы. Одна строка на весь проект: её показывают и neofetch в
+/* Версия системы. Одна строка на весь проект: её показывают и neofetch в
  * терминале, и экран "о системе". */
-#define PROSHIVKAOS_VERSION "0.12.0 Nizhny Novgorod"
+#define PROSHIVKAOS_VERSION "0.8.0"
 
 /* ---------------- Консоль ---------------- */
 void hal_console_init(void);
@@ -79,9 +79,16 @@ enum {
 /* ---------------- Память ---------------- */
 void  hal_mem_init(void);
 void *hal_mem_alloc(size_t size);
+void *hal_mem_try_alloc(size_t size); /* NULL on exhaustion; never panics */
 void  hal_mem_free(void *ptr);
 size_t hal_mem_used(void);    /* сколько байт кучи занято  */
 size_t hal_mem_total(void);   /* сколько всего доступно     */
+
+/* Физическая память машины в байтах, как её описал загрузчик: всего и
+ * доступно (usable). 0 — платформа карту памяти не предоставляет. Это не
+ * куча ядра (hal_mem_*), а объём ОЗУ для sysinfo() и экранов «о системе». */
+uint64_t hal_mem_phys_total(void);
+uint64_t hal_mem_phys_avail(void);
 
 /* ---------------- Потоки (заготовка API, реализация — этап 2) ---------------- */
 typedef struct hal_thread hal_thread_t;
