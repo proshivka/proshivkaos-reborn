@@ -26,7 +26,7 @@
 #define BG_DARK    1
 #define BG_LIGHT   2
 
-#define IMAGE_MAX_FILE_BYTES RAMFS_MAX_BIG_SIZE
+#define IMAGE_MAX_FILE_BYTES (4u * 1024u * 1024u)  /* не RAMFS_MAX_BIG_SIZE: 256 МиБ в BSS ломали загрузку */
 #define IMAGE_KIND_PNG 1
 #define IMAGE_KIND_GIF 2
 

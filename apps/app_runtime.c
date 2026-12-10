@@ -109,6 +109,12 @@ static int rt_fs_rename(const char *old_path, const char *new_path) {
     return ramfs_rename(old_path, new_path);
 }
 
+/* ---------------- Время ---------------- */
+
+static uint64_t rt_uptime_s(void) {
+    return hal_time_ms() / 1000u;
+}
+
 /* ---------------- Системная информация ---------------- */
 
 static const char *rt_os_version(void) {
@@ -169,7 +175,8 @@ static pos_api_t g_api = {
     .gfx_present   = 0,
     .input_poll    = 0,
     .fs_rm         = rt_fs_rm,
-    .fs_rename     = rt_fs_rename
+    .fs_rename     = rt_fs_rename,
+    .uptime_s      = rt_uptime_s
 };
 
 const pos_api_t *pos_api_get(void) {

@@ -151,6 +151,9 @@ typedef struct pos_api {
     /* --- Расширение ФС (добавлено в 1.0+) --- */
     int  (*fs_rm)(const char *path);
     int  (*fs_rename)(const char *old_path, const char *new_path);
+
+    /* --- Время (добавлено в 1.0+) --- */
+    uint64_t (*uptime_s)(void);   /* секунд с запуска системы */
 } pos_api_t;
 
 #ifdef POS_APP_STANDALONE
@@ -238,6 +241,18 @@ static inline uint64_t app_time_ms(void) {
 static inline uint64_t app_time_us(void) {
     const pos_api_t *api = pos_api_get();
     return (api && api->time_us) ? api->time_us() : 0u;
+}
+
+/* Аптайм: целые секунды с запуска системы (монотонно, не зависит от RTC).
+ * Поле uptime_s добавлено в конец pos_api_t позже остальных, поэтому перед
+ * его чтением проверяется размер таблицы: если ядро старее заголовка (или
+ * таблица собрана без этого поля), используется app_time_ms() / 1000. */
+static inline uint64_t app_uptime_s(void) {
+    const pos_api_t *api = pos_api_get();
+    if (!api) return 0u;
+    if (api->size >= offsetof(pos_api_t, uptime_s) + sizeof(api->uptime_s) && api->uptime_s)
+        return api->uptime_s();
+    return app_time_ms() / 1000u;
 }
 
 static inline void app_sleep_ms(uint32_t ms) {

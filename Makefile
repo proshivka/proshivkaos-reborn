@@ -180,6 +180,38 @@ endif
 SCREEN_W ?= 400
 SCREEN_H ?= 800
 
+# Стартовое разрешение оконного интерфейса (gui / gui-run / gui-iso). Задаётся
+# теми же флагами, что и у тач-сборки, но ТОЛЬКО если их передали явно:
+#   make gui-run SCREEN_W=1440 SCREEN_H=900
+# (по умолчанию SCREEN_W/SCREEN_H = 400x800 — это портрет тач-сборки, для окон
+# он не годится). Можно и напрямую: make gui-run GUI_W=1440 GUI_H=900.
+# Без флагов поведение прежнее: x86 стартует с 320x200, x86_64 — с режима,
+# который выставил Limine (1920x1080). Менять разрешение можно и на лету —
+# в приложении «Настройки» (A/B/C/E/F). Если режим недоступен, GUI тихо
+# остаётся на том, что есть. Нужны оба числа сразу.
+ifeq ($(origin GUI_W),undefined)
+  ifneq ($(filter command%,$(origin SCREEN_W)),)
+    GUI_W := $(SCREEN_W)
+  endif
+endif
+ifeq ($(origin GUI_H),undefined)
+  ifneq ($(filter command%,$(origin SCREEN_H)),)
+    GUI_H := $(SCREEN_H)
+  endif
+endif
+GUI_RES_FLAGS :=
+GUI_LIMINE_RES :=
+ifneq ($(strip $(GUI_W))$(strip $(GUI_H)),)
+  ifeq ($(and $(strip $(GUI_W)),$(strip $(GUI_H))),)
+    $(error Разрешение GUI задаётся парой: SCREEN_W=<ширина> SCREEN_H=<высота> (или GUI_W/GUI_H))
+  endif
+  ifeq ($(shell printf '%s %s' '$(strip $(GUI_W))' '$(strip $(GUI_H))' | grep -Ec '^[1-9][0-9]* [1-9][0-9]*$$'),0)
+    $(error Разрешение GUI должно быть целыми положительными числами, получено: $(GUI_W)x$(GUI_H))
+  endif
+  GUI_RES_FLAGS  := -DPROSHIVKA_GUI_W=$(strip $(GUI_W)) -DPROSHIVKA_GUI_H=$(strip $(GUI_H))
+  GUI_LIMINE_RES := $(strip $(GUI_W))x$(strip $(GUI_H))x32
+endif
+
 # Конкретная плата (имеет смысл только для ARCH=arm64). По умолчанию —
 # эмулятор (arch/arm64/boards/qemu.h). BOARD=mido подключает
 # arch/arm64/boards/mido.h: адреса реального Xiaomi Redmi Note 4/4X,
@@ -228,6 +260,7 @@ endif
 CFLAGS := -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
           -fno-builtin -Wall -Wextra -O2 $(ARCH_CFLAGS) \
           -DPROSHIVKA_SCREEN_W=$(SCREEN_W) -DPROSHIVKA_SCREEN_H=$(SCREEN_H) \
+          $(GUI_RES_FLAGS) \
           -Ihal -Ifs -Ishell -Iapps -Inet -Inet/ssh -Igui -Igui/touch $(ARCH_INC) \
           $(EXTRA_CFLAGS)
 
@@ -238,6 +271,7 @@ CFLAGS := -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
 # --- Общее ядро: не знает ни одной архитектурной подробности ---------------
 CORE_SOURCES := \
     kernel/kstring.c \
+    kernel/elf_loader.c \
     hal/hal_mem.c \
     hal/hal_thread.c \
     hal/hal_blk_stub.c \
@@ -245,11 +279,13 @@ CORE_SOURCES := \
     fs/ramfs_persist.c \
     shell/sh.c \
     apps/app_runtime.c \
+    apps/elf_runtime.c \
     apps/hello.c \
     apps/installer.c \
     apps/poscc.c \
     apps/pkg.c \
-    apps/buildsys.c
+    apps/buildsys.c \
+    apps/zip.c
 
 # --- Графика, общая для всех платформ --------------------------------------
 GFX_COMMON_SOURCES := \
@@ -311,7 +347,10 @@ else ifeq ($(ARCH),x86_64)
       arch/x86/rtc.c \
       arch/x86/pit.c \
       arch/x86/pci.c \
+      arch/x86/entropy.c \
       hal/hal_time_x86.c
+
+  ARCH_BASE_SOURCES += arch/x86_64/vm.c kernel/user_mode.c
 
   TEXT_SOURCES := $(CORE_SOURCES) $(ARCH_BASE_SOURCES) \
       kernel/kernel.c kernel/panic.c \
@@ -328,7 +367,7 @@ else ifeq ($(ARCH),x86_64)
   ARCH_INPUT_SOURCES := arch/x86/keyboard.c arch/x86/mouse.c hal/hal_input_x86.c
 
   BOOT_ASM :=
-  BOOT_S   := arch/x86_64/boot.S
+  BOOT_S   := arch/x86_64/boot.S arch/x86_64/user_entry.S
 
 else
 
@@ -416,6 +455,14 @@ GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     gui/cursor.c gui/gconsole.c gui/png.c gui/gif.c apps/editor.c \
     gui/terminal_app.c gui/settings_app.c gui/files_app.c gui/image_app.c gui/wm.c
 
+
+# User-mode syscall diagnostics share the HAL console API. GUI/touch profiles
+# do not normally initialize a text console, but link its backend so the
+# common user-runtime object remains linkable in every x86_64 profile.
+ifeq ($(ARCH),x86_64)
+  GUI_SOURCES += hal/hal_console_x86_64.c arch/x86/font8x16_data.c
+endif
+
 # Сеть в окне терминала (только x86): драйвер карты, стек и сетевые команды.
 # terminal_app.c общий с тач-сборкой, поэтому сеть подключается не в нём, а
 # через gui/terminal_net.c — в тач-сборке этого файла нет, и ничего не меняется.
@@ -447,6 +494,10 @@ TOUCH_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     gui/touch/app_about.c \
     gui/touch/app_wifi.c \
     gui/touch/touch_ui.c
+
+ifeq ($(ARCH),x86_64)
+  TOUCH_SOURCES += hal/hal_console_x86_64.c arch/x86/font8x16_data.c
+endif
 
 # ============================================================================
 #  Преобразование списков исходников в объектные файлы
@@ -543,7 +594,7 @@ BOOT_IMG_RAW:= $(BUILD)/proshivkaos_boot_uncompressed.img
 BOOT_IMG_SWAP:= $(BUILD)/proshivkaos_boot_swap.img
 ISO         := $(BUILD)/proshivkaos.iso
 
-.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso touch-iso-run iso-run image bootimg help mido disk disk-reset test-fs test-api test-cc test-pkg pkg-server
+.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso touch-iso-run iso-run image bootimg help mido disk disk-reset test-fs test-zip test-api test-cc test-pkg test-elf test-mem pkg-server user-test-elf user-abi-check musl-port-check musl-build musl-hello musl-clean cxxabi-build cxxabi-check cxxabi-clean gcc-runtime-build gcc-runtime-check gcc-runtime-clean libstdcxx-build libstdcxx-check libstdcxx-clean toolchain-build toolchain-install toolchain-clean toolchain-check
 
 all: text
 
@@ -592,6 +643,27 @@ $(OBJDIR)/%.o: %.asm
 # ============================================================================
 #  Цели сборки
 # ============================================================================
+# Small static ELF64 payload used to exercise CPL3 + int 0x80 from the shell.
+USER_TEST_OBJ := $(OBJDIR)/tests/user_hello.o
+USER_TEST_ELF := $(BUILD)/user_hello.elf
+$(USER_TEST_OBJ): tests/user_hello.S $(CFLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) -c -ffreestanding -fno-pie -mno-red-zone $< -o $@
+$(USER_TEST_ELF): $(USER_TEST_OBJ) tests/user_hello.ld
+	@mkdir -p $(dir $@)
+	$(LD) -T tests/user_hello.ld -nostdlib -static -o $@ $(USER_TEST_OBJ)
+user-test-elf: $(USER_TEST_ELF)
+	@echo "test ELF ready: $(USER_TEST_ELF)"
+
+USER_ABI_CHECK_OBJ := $(OBJDIR)/tests/user_syscall_api.o
+$(USER_ABI_CHECK_OBJ): tests/user_syscall_api.c userland/include/proshivkaos/syscall.h $(CFLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
+	    -fno-builtin -Wall -Wextra -Werror -O2 -mno-red-zone \
+	    -mcmodel=small -Iuserland/include -c $< -o $@
+user-abi-check: $(USER_ABI_CHECK_OBJ)
+	@echo "userland syscall header: compile OK"
+
 text: $(KERNEL_ELF)
 $(KERNEL_ELF): $(TEXT_OBJ) $(LINKER_SCRIPT)
 	@mkdir -p $(dir $@)
@@ -849,7 +921,7 @@ define uefi_prepare_esp
 	rm -rf $(BUILD)/esp
 	mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/boot/limine
 	cp $(LIMINE_EFI) $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
-	cp boot/limine/limine.conf $(BUILD)/esp/boot/limine/limine.conf
+	sed 's|^\( *resolution:\).*|\1 $(or $(2),1920x1080x32)|' boot/limine/limine.conf > $(BUILD)/esp/boot/limine/limine.conf
 	cp $(1) $(BUILD)/esp/boot/kernel.elf
 endef
 
@@ -861,7 +933,7 @@ run: $(KERNEL_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
 	    $(DISK_ARGS) $(NET) $(USB_ARGS) -serial mon:stdio
 
 gui-run: $(GUI_ELF) $(LIMINE_EFI) $(if $(DISK),disk)
-	$(call uefi_prepare_esp,$(GUI_ELF))
+	$(call uefi_prepare_esp,$(GUI_ELF),$(GUI_LIMINE_RES))
 	$(QEMU) -machine q35 -m 512 \
 	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	    -drive format=raw,file=fat:rw:$(BUILD)/esp \
@@ -886,7 +958,7 @@ iso: $(KERNEL_ELF) $(LIMINE_EFI)
 	@echo "готово: $(ISO)"
 
 gui-iso: $(GUI_ELF) $(LIMINE_EFI)
-	$(call uefi_prepare_esp,$(GUI_ELF))
+	$(call uefi_prepare_esp,$(GUI_ELF),$(GUI_LIMINE_RES))
 	python3 tools/mkiso.py $(BUILD)/esp $(BUILD)/proshivkaos_gui.iso
 	@echo "готово: $(BUILD)/proshivkaos_gui.iso"
 
@@ -978,6 +1050,25 @@ test-fs:
 	    tools/ramfs_persist_test.c fs/ramfs.c fs/ramfs_persist.c -o build/ramfs_persist_test
 	./build/ramfs_persist_test
 
+test-zip:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O2 -Ihal -Ifs -Iapps \
+	    tools/zip_test.c apps/zip.c fs/ramfs.c fs/ramfs_persist.c \
+	    -o build/zip_test
+	./build/zip_test
+
+test-mem:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O2 -Ihal \
+	    tools/hal_mem_test.c hal/hal_mem.c -o build/hal_mem_test
+	./build/hal_mem_test
+
+test-elf:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O2 -Ikernel \
+	    tools/elf_test.c kernel/elf_loader.c -o build/elf_test
+	./build/elf_test
+
 test-api:
 	@mkdir -p build
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Iapps \
@@ -1044,6 +1135,85 @@ help:
 	@echo "  make [ARCH=...] disk           создать образ диска disk.img (RamFS сохраняется на него)"
 	@echo "  make [ARCH=...] disk-reset     стереть образ диска и создать заново"
 	@echo "  make test-fs                   проверить сохранение RamFS на хосте"
+	@echo "  make test-zip                  проверить zip/unzip на хосте"
+	@echo "  make test-elf                  проверить ELF64 loader"
+	@echo "  make ARCH=x86_64 user-test-elf собрать ELF-тест Ring 3 (elf run)"
+	@echo "  make test-mem                  проверить kernel heap"
+	@echo "  make musl-port-check           проверить syscall backend musl"
+	@echo "  make musl-build                собрать статическую musl 1.2.6"
+	@echo "  make musl-hello                собрать тестовый ELF с musl"
+	@echo "  make musl-clean                удалить результаты сборки musl"
+	@echo "  make cxxabi-build              собрать bootstrap C++ ABI"
+	@echo "  make cxxabi-check              проверить статическую C++ ABI линковку"
+	@echo "  make cxxabi-clean              удалить результаты C++ ABI"
+	@echo "  make gcc-runtime-build         подготовить libsupc++ и libgcc"
+	@echo "  make gcc-runtime-check         проверить RTTI и C++ исключения"
+	@echo "  make gcc-runtime-clean         удалить результаты GCC runtime"
+	@echo "  make libstdcxx-build           собрать libstdc++ из GCC 14.2.0 source"
+	@echo "  make libstdcxx-check           проверить статическую линковку STL"
+	@echo "  make libstdcxx-clean           удалить результаты libstdc++"
+	@echo "  make toolchain-check           проверить конфигурацию musl-cross-make"
+	@echo "  make toolchain-build           собрать GCC 14.2 cross toolchain через musl-cross-make"
+	@echo "  make toolchain-install         установить libstdc++/libgcc в sysroot proshivkaOS"
+	@echo "  make toolchain-clean           удалить сборку cross toolchain"
 	@echo "  make clean                     удалить build/"
 	@echo ""
 	@echo "  Разрешение тач-сборки: make ARCH=arm64 touch SCREEN_W=720 SCREEN_H=1440"
+	@echo "  Разрешение GUI:        make gui-run SCREEN_W=1440 SCREEN_H=900   (x86 и x86_64)"
+
+# musl 1.2.6 port: compile backend, build static libc, and link a sample ELF.
+musl-port-check:
+	sh ./ports/musl/tests/check.sh
+
+musl-build:
+	sh ./ports/musl/build.sh
+
+musl-hello: musl-build
+	sh ./ports/musl/tests/build-hello.sh
+
+musl-clean:
+	rm -rf ports/musl/build-x86_64 ports/musl/install-x86_64 ports/musl/tests/hello-musl.elf
+
+# Minimal Itanium C++ ABI bootstrap for static x86_64 programs.
+cxxabi-build: musl-build
+	sh ./ports/cxxabi/build.sh
+
+cxxabi-check: musl-build
+	sh ./ports/cxxabi/tests/check.sh
+
+cxxabi-clean:
+	rm -rf ports/cxxabi/build
+
+# GCC C++ runtime bootstrap: libsupc++, DWARF unwinder, and compiler helpers.
+gcc-runtime-build: musl-build cxxabi-build
+	sh ./ports/gcc-runtime/build.sh
+
+gcc-runtime-check: musl-build cxxabi-build gcc-runtime-build
+	sh ./ports/gcc-runtime/tests/check.sh
+
+gcc-runtime-clean:
+	rm -rf ports/gcc-runtime/build
+
+# GCC 14.2 libstdc++ source port. Requires GCC_SOURCE and a musl-targeting
+# x86_64-linux-musl cross compiler; see ports/libstdcxx/README.md.
+toolchain-check:
+	sh ./ports/toolchain/check-config.sh
+
+toolchain-build:
+	sh ./ports/toolchain/build.sh
+
+toolchain-install: toolchain-build musl-build
+	sh ./ports/toolchain/install-runtime.sh
+
+toolchain-clean:
+	$(MAKE) -C ports/toolchain/musl-cross-make clean
+	rm -rf ports/toolchain/musl-cross-make/output ports/toolchain/toolchain.path
+
+libstdcxx-build: toolchain-build musl-build
+	sh ./ports/libstdcxx/build.sh
+
+libstdcxx-check: libstdcxx-build
+	sh ./ports/libstdcxx/check.sh
+
+libstdcxx-clean:
+	rm -rf ports/libstdcxx/build-x86_64 ports/libstdcxx/libstdc++.a

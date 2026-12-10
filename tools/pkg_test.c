@@ -20,8 +20,12 @@ uint64_t hal_time_ms(void) { return 1000u; }
 uint64_t hal_time_us(void) { return 1000000u; }
 void hal_time_delay_ms(uint32_t ms) { (void)ms; }
 void hal_time_rtc(int *y, int *mo, int *d, int *h, int *mi, int *s) {
-    if (y) *y = 2026; if (mo) *mo = 12; if (d) *d = 1;
-    if (h) *h = 12; if (mi) *mi = 0; if (s) *s = 0;
+    if (y) *y = 2026;
+    if (mo) *mo = 12;
+    if (d) *d = 1;
+    if (h) *h = 12;
+    if (mi) *mi = 0;
+    if (s) *s = 0;
 }
 
 static char g_cap[1024];

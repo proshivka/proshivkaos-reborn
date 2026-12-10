@@ -178,6 +178,9 @@ const char *hal_board_name(void) {
     return g_device_model;
 }
 
+uint64_t hal_mem_phys_total(void) { return 0; }
+uint64_t hal_mem_phys_avail(void) { return 0; }
+
 const char *hal_platform_device_model(void) {
     return g_device_model;
 }

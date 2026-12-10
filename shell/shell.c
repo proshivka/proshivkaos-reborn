@@ -23,6 +23,8 @@
 #include "pkg.h"
 #include "sh.h"
 #include "buildsys.h"
+#include "elf_runtime.h"
+#include "zip.h"
 #include "hal_time.h"
 
 #define CMD_BUF_SIZE   128
@@ -36,6 +38,7 @@ static int str_eq(const char *a, const char *b) {
 static void put_ip(const uint8_t *ip);
 static void put_mac(const uint8_t *m);
 static void put_dec(unsigned v);
+static void put_hex64(uint64_t value);
 static int  parse_ip(const char *s, uint8_t out[4]);
 
 
@@ -61,6 +64,8 @@ static int tokenize(char *line, char *argv[], int max_args) {
  * path_resolve(), так что относительные имена работают от неё. Домашняя
  * папка ("~") — корень, как и в оконном терминале. */
 static char g_cwd[RAMFS_MAX_PATH_LEN] = "/";
+static elf_image_t g_loaded_elf;
+static int g_loaded_elf_valid;
 
 /* Превращает аргумент-путь в канонический абсолютный: относительное имя
  * приклеивается к g_cwd, "." и пустые сегменты выбрасываются, ".." снимает
@@ -612,6 +617,16 @@ static void put_dec(unsigned v) {
     while (n) hal_console_putc(b[--n]);
 }
 
+static void put_hex64(uint64_t value) {
+    static const char digits[] = "0123456789abcdef";
+    char b[16];
+    for (int i = 15; i >= 0; i--) {
+        b[i] = digits[value & 15u];
+        value >>= 4;
+    }
+    for (unsigned i = 0; i < sizeof(b); i++) hal_console_putc(b[i]);
+}
+
 static void put_ip(const uint8_t *ip) {
     for (int i = 0; i < 4; i++) { if (i) hal_console_putc('.'); put_dec(ip[i]); }
 }
@@ -820,6 +835,133 @@ static void cmd_mv(int argc, char *argv[]) {
     }
 }
 
+static void cmd_elf(int argc, char *argv[]) {
+    if (argc < 2) {
+        hal_console_write("использование: elf <info|load|run|unload> [файл]\n");
+        return;
+    }
+
+    if (str_eq(argv[1], "unload")) {
+        if (!g_loaded_elf_valid) {
+            hal_console_write("ELF: нет загруженного образа\n");
+            return;
+        }
+        elf_runtime_unload(&g_loaded_elf);
+        g_loaded_elf_valid = 0;
+        hal_console_write("ELF: staging image unloaded\n");
+        return;
+    }
+
+    if (str_eq(argv[1], "run")) {
+#if defined(__x86_64__)
+        if (argc < 3) {
+            hal_console_write("использование: elf run <файл> [аргументы...]\n");
+            return;
+        }
+        char run_path[RAMFS_MAX_PATH_LEN];
+        path_resolve(argv[2], run_path, sizeof(run_path));
+        elf_image_t run_image;
+        elf_load_error_t load_rc = elf_runtime_load_file(run_path, &run_image);
+        if (load_rc != ELF_LOAD_OK) {
+            hal_console_write("ELF: загрузка отклонена: ");
+            hal_console_write(elf_load_error_string(load_rc));
+            hal_console_putc('\n');
+            return;
+        }
+        hal_console_write("ELF: entering x86_64 user mode (CPL3)...\n");
+        int status = 0;
+        const char *user_argv[CMD_MAX_ARGS];
+        int user_argc = 1;
+        user_argv[0] = run_path;
+        for (int ai = 3; ai < argc && user_argc < CMD_MAX_ARGS; ai++)
+            user_argv[user_argc++] = argv[ai];
+        /* Минимальное окружение: libc-программы (getenv, getpwuid через
+         * USER, std::filesystem по PWD) ожидают хотя бы эти имена. */
+        static const char *const user_envp[] = {
+            "PATH=/bin:/usr/bin",
+            "HOME=/",
+            "USER=root",
+            "LOGNAME=root",
+            "SHELL=/bin/sh",
+            "TERM=vt100",
+            "PWD=/",
+        };
+        int run_rc = elf_runtime_execute_argv(&run_image,
+                                               user_argc, user_argv,
+                                               (int)(sizeof(user_envp) /
+                                                     sizeof(user_envp[0])),
+                                               user_envp, &status);
+        elf_runtime_unload(&run_image);
+        if (run_rc == 0) {
+            hal_console_write("ELF: user process exited, status=");
+            put_dec((unsigned)status);
+            hal_console_putc('\n');
+        } else {
+            hal_console_write("ELF: could not start user process\n");
+        }
+#else
+        hal_console_write("ELF: запуск CPL3 пока доступен только на x86_64\n");
+#endif
+        return;
+    }
+
+    if (!str_eq(argv[1], "info") && !str_eq(argv[1], "load")) {
+        hal_console_write("elf: неизвестная операция\n");
+        return;
+    }
+    if (argc < 3) {
+        hal_console_write("использование: elf <info|load|run> <файл>\n");
+        return;
+    }
+
+    char path[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[2], path, sizeof(path));
+    elf_image_t image;
+    elf_image_t *target = &image;
+    if (str_eq(argv[1], "load")) {
+        if (g_loaded_elf_valid) {
+            hal_console_write("ELF: сначала выполните elf unload\n");
+            return;
+        }
+        target = &g_loaded_elf;
+    }
+
+    elf_load_error_t rc = elf_runtime_load_file(path, target);
+    if (rc != ELF_LOAD_OK) {
+        hal_console_write("ELF: загрузка отклонена: ");
+        hal_console_write(elf_load_error_string(rc));
+        hal_console_putc('\n');
+        return;
+    }
+
+    if (str_eq(argv[1], "load")) g_loaded_elf_valid = 1;
+    hal_console_write("ELF64: статический образ\n  entry: 0x");
+    put_hex64(target->entry);
+    hal_console_write("\n  segments: ");
+    put_dec(target->segment_count);
+    hal_console_write("\n  memory: ");
+    put_dec((unsigned)target->image_bytes);
+    hal_console_write(" bytes\n");
+    for (uint16_t i = 0; i < target->segment_count; i++) {
+        const elf_segment_t *seg = &target->segments[i];
+        hal_console_write("  ["); put_dec(i); hal_console_write("] vaddr=0x");
+        put_hex64(seg->vaddr);
+        hal_console_write(" mem="); put_dec((unsigned)seg->memsz);
+        hal_console_write(" file="); put_dec((unsigned)seg->filesz);
+        hal_console_write(" flags=");
+        hal_console_putc((seg->flags & ELF64_PF_R) ? 'r' : '-');
+        hal_console_putc((seg->flags & ELF64_PF_W) ? 'w' : '-');
+        hal_console_putc((seg->flags & ELF64_PF_X) ? 'x' : '-');
+        hal_console_putc('\n');
+    }
+
+    if (str_eq(argv[1], "info")) {
+        elf_runtime_unload(target);
+    } else {
+        hal_console_write("ELF: сегменты загружены в staging-память; запуск пока недоступен (нет VM/address-space и user mode).\n");
+    }
+}
+
 static int rx_hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -877,6 +1019,52 @@ static void cmd_pkg(int argc, char *argv[]) {
     pkg_cmd(argc, argv);
 }
 
+static void cmd_zip(int argc, char *argv[]) {
+    int recursive = 0;
+    int i = 1;
+    if (i < argc && str_eq(argv[i], "-r")) { recursive = 1; i++; }
+    if (argc - i < 2) {
+        hal_console_write("использование: zip [-r] <архив.zip> <файл|каталог...>\n");
+        return;
+    }
+
+    static char archive[RAMFS_MAX_PATH_LEN];
+    static char resolved[CMD_MAX_ARGS][RAMFS_MAX_PATH_LEN];
+    const char *paths[CMD_MAX_ARGS];
+    const char *names[CMD_MAX_ARGS];
+
+    path_resolve(argv[i], archive, sizeof(archive));
+    int count = 0;
+    for (int k = i + 1; k < argc && count < CMD_MAX_ARGS; k++) {
+        path_resolve(argv[k], resolved[count], sizeof(resolved[count]));
+        paths[count] = resolved[count];
+        names[count] = argv[k];
+        count++;
+    }
+    zip_create(archive, count, paths, names, recursive);
+}
+
+static void cmd_unzip(int argc, char *argv[]) {
+    int list_only = 0, overwrite = 0;
+    int i = 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        if (str_eq(argv[i], "-l"))      list_only = 1;
+        else if (str_eq(argv[i], "-o")) overwrite = 1;
+        else break;
+        i++;
+    }
+    if (i >= argc) {
+        hal_console_write("использование: unzip [-l] [-o] <архив.zip> [каталог]\n");
+        return;
+    }
+
+    static char archive[RAMFS_MAX_PATH_LEN];
+    static char dest[RAMFS_MAX_PATH_LEN];
+    path_resolve(argv[i], archive, sizeof(archive));
+    path_resolve(i + 1 < argc ? argv[i + 1] : ".", dest, sizeof(dest));
+    unzip_extract(archive, dest, list_only, overwrite);
+}
+
 static void cmd_run(int argc, char *argv[]) {
     if (argc < 2) {
         hal_console_write("использование: run <программа|файл.pbin> [аргументы...]\n");
@@ -921,6 +1109,7 @@ static void cmd_help(void) {
         "  pkg <cmd>            - пакетный менеджер (pkg help)\n"
         "  rx <путь>            - приём файла по UART (hex + '.')\n"
         "  run <app> [args...]  - запустить программу или .pbin\n"
+        "  elf <info|load|run|unload> [файл] - ELF64 / запуск CPL3\n"
         "  sh <файл.sh> [args]  - выполнить .sh скрипт\n"
         "  cmake [-S s] [-B b]  - генерация build.ninja из CMakeLists.txt\n"
         "  ninja [-C dir]       - инкрементальная сборка по build.ninja\n"
@@ -934,6 +1123,8 @@ static void cmd_help(void) {
         "  http <host> [path]   - HTTP GET по порту 80\n"
         "  https <host|url> [p] - HTTPS GET (TLS 1.3)\n"
         "  wget <url> [-O f]    - скачать файл по HTTP/HTTPS в RamFS\n"
+        "  zip [-r] <архив> <путь...> - упаковать файлы/каталоги в ZIP\n"
+        "  unzip [-l] [-o] <архив> [каталог] - распаковать/показать ZIP\n"
         "  git <clone|init|status|log> - Git-клиент (HTTPS/HTTP)\n"
         "  ssh [-p port] user@host [cmd] - SSH\n"
     );
@@ -956,7 +1147,7 @@ static void print_prompt(void) {
 static const char *const COMMANDS[] = {
     "ls", "cd", "pwd", "mkdir", "cat", "touch", "rm", "mv", "edit", "neofetch", "df", "fsinfo",
     "apps", "cc", "c++", "cxx", "g++", "pkg", "rx", "run", "sh", "cmake", "ninja", "help",
-    "clear", "echo",
+    "clear", "echo", "zip", "unzip",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
 };
 
@@ -1081,6 +1272,9 @@ static int exec_shell_cmd(int argc, char *argv[]) {
         else if (str_eq(argv[0], "pkg"))      cmd_pkg(argc, argv);
         else if (str_eq(argv[0], "rx"))       cmd_rx(argc, argv);
         else if (str_eq(argv[0], "run"))      cmd_run(argc, argv);
+        else if (str_eq(argv[0], "zip"))      cmd_zip(argc, argv);
+        else if (str_eq(argv[0], "unzip"))    cmd_unzip(argc, argv);
+        else if (str_eq(argv[0], "elf"))      cmd_elf(argc, argv);
         else if (str_eq(argv[0], "sh"))       { cmd_sh(argc, argv); return g_shell_sh.last_status; }
         else if (str_eq(argv[0], "cmake"))    { buildsys_ctx_t bc; shell_make_buildsys_ctx(&bc); return cmake_main(&bc, argc, argv); }
         else if (str_eq(argv[0], "ninja"))    { buildsys_ctx_t bc; shell_make_buildsys_ctx(&bc); return ninja_main(&bc, argc, argv); }

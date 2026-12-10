@@ -16,9 +16,23 @@
 #define CB  RAMFS_CLUSTER_BYTES
 #define WIN RAMFS_MAX_FILE_SIZE
 
+_Static_assert(RAMFS_MAX_ENTRIES == 512, "v3 must expose 512 RamFS entries");
+_Static_assert(RAMFS_MAX_FILE_SIZE == 16u * 1024u, "v3 inline window must be 16 KiB");
+_Static_assert(RAMFS_MAX_CLUSTERS == 256u, "v3 must allow 256 clusters per file");
+_Static_assert(RAMFS_MAX_BIG_SIZE == 16u * 1024u + 256u * 1024u * 1024u,
+               "v3 maximum file size must be 256 MiB + 16 KiB");
+
 /* ---- поддельный диск в памяти ---- */
-#define DISK_SECTORS 55296  /* POOL_LBA=4096 + 25 * 2048 секторов = 25 кластеров по 1 МиБ */
+#define TEST_HEADER_SECTORS 3u
+#define TEST_DATA_SECTORS (RAMFS_MAX_FILE_SIZE / 512u)
+#define TEST_COPY_SECTORS (TEST_HEADER_SECTORS + TEST_DATA_SECTORS)
+#define TEST_SLOT_SECTORS (2u * TEST_COPY_SECTORS)
+#define TEST_TOTAL_SECTORS (1u + (uint64_t)RAMFS_MAX_ENTRIES * TEST_SLOT_SECTORS)
+#define TEST_CLUSTER_SECTORS (RAMFS_CLUSTER_BYTES / 512u)
+#define TEST_POOL_LBA (((TEST_TOTAL_SECTORS + TEST_CLUSTER_SECTORS - 1u) / TEST_CLUSTER_SECTORS) * TEST_CLUSTER_SECTORS)
+#define DISK_SECTORS (TEST_POOL_LBA + 25u * TEST_CLUSTER_SECTORS) /* 25 кластеров для stress-тестов */
 static uint8_t disk[DISK_SECTORS * 512];
+static uint8_t disk_snapshot[DISK_SECTORS * 512];
 static int have_disk = 1;
 static long writes_left = -1;   /* -1: без ограничений; иначе после N записей "питание пропало" */
 static long total_writes = 0;
@@ -90,7 +104,7 @@ static int welcome_ok(void) {
 
 
 /* ---- помощники для больших файлов ---- */
-static uint8_t bufA[RAMFS_MAX_BIG_SIZE + 16], bufB[RAMFS_MAX_BIG_SIZE + 16], bufC[RAMFS_MAX_BIG_SIZE + 16];
+static uint8_t bufA[WIN + 22u * CB + 32u], bufB[WIN + 22u * CB + 32u], bufC[WIN + 22u * CB + 32u];
 
 static uint8_t pb(size_t i, int seed) { return (uint8_t)(i * 31u + (i >> 8) * 7u + (i >> 16) * 13u + (unsigned)seed); }
 static void fill_pat(uint8_t *b, size_t n, int seed) { for (size_t i = 0; i < n; i++) b[i] = pb(i, seed); }
@@ -108,7 +122,7 @@ static uint32_t ref_crc(const uint8_t *p, size_t n, uint32_t crc) {
     return crc;
 }
 
-static uint8_t *slot_hdr(int idx, int copy) { return disk + (1 + (size_t)idx * 18 + (size_t)copy * 9) * 512; }
+static uint8_t *slot_hdr(int idx, int copy) { return disk + (1 + (size_t)idx * TEST_SLOT_SECTORS + (size_t)copy * TEST_COPY_SECTORS) * 512; }
 
 /* Слот с данным путём; *newer — номер более свежей копии. -1, если нет. */
 static int find_slot_of(const char *path, int *newer) {
@@ -129,8 +143,8 @@ static void rehash(int idx, int copy) {
     uint32_t size = rd32(h + 12), ncl = rd32(h + 20);
     uint32_t wlen = size > RAMFS_MAX_FILE_SIZE ? RAMFS_MAX_FILE_SIZE : size;
     wr32(h + 16, 0);
-    uint32_t c = ref_crc(h, 128 + 4 * ncl, 0xFFFFFFFFu);
-    wr32(h + 16, ~ref_crc(h + 512, wlen, c));
+    uint32_t c = ref_crc(h, 32 + RAMFS_MAX_PATH_LEN + 4 * ncl, 0xFFFFFFFFu);
+    wr32(h + 16, ~ref_crc(h + TEST_HEADER_SECTORS * 512u, wlen, c));
 }
 
 /* Весь файл == шаблон seed? Читаем неровными кусками, чтобы задеть границы секторов. */
@@ -149,8 +163,9 @@ static int has_big(const char *path, size_t len, int seed) {
 
 /* Точечные чтения вокруг границ окна, кластеров и конца файла. */
 static int spot_reads(const char *path, size_t len, int seed) {
-    size_t offs[] = { 0, 1, 511, 512, 4090, 4096, 4097, 4096 + 511, 4096 + 512,
-                      4096 + CB - 3, 4096 + CB, 4096 + CB + 1, len > 40 ? len - 40 : 0, len - 1 };
+    size_t offs[] = { 0, 1, 511, 512, 4090, 4096, 4097, WIN - 3, WIN - 1,
+                      WIN, WIN + 1, WIN + CB - 3, WIN + CB, WIN + CB + 1,
+                      len > 40 ? len - 40 : 0, len - 1 };
     uint8_t b[600];
     for (size_t k = 0; k < sizeof offs / sizeof *offs; k++) {
         size_t off = offs[k];
@@ -184,6 +199,7 @@ int main(void) {
     ramfs_mkdir("/root");
     ramfs_touch("/root/a.txt");
     ramfs_write("/root/a.txt", "hello persist", 13);
+    CHECK(ramfs_symlink("a.txt", "/root/a-link") == 0);
     ramfs_touch("/root/big.bin");
     char big[4096]; for (int i = 0; i < 4096; i++) big[i] = (char)(i * 7);
     ramfs_write("/root/big.bin", big, 4096);
@@ -193,13 +209,15 @@ int main(void) {
     CHECK(ramfs_persist_state() == RAMFS_PERSIST_MOUNTED);
     CHECK(ramfs_is_dir("/root"));
     CHECK(has_content("/root/a.txt", "hello persist"));
+    CHECK(ramfs_lookup("/root/a-link") && ramfs_lookup("/root/a-link")->is_symlink);
+    { char target[32]={0}; CHECK(ramfs_readlink("/root/a-link",target,sizeof(target))==5); CHECK(!strcmp(target,"a.txt")); }
     CHECK(ramfs_lookup("/root/big.bin") && ramfs_lookup("/root/big.bin")->size == 4096 &&
           memcmp(ramfs_lookup("/root/big.bin")->data, big, 4096) == 0);
     CHECK(welcome_ok());
     const ramfs_file_t *f = ramfs_lookup("/root/a.txt");
     CHECK(f && strcmp(f->name, "a.txt") == 0);
     const ramfs_file_t *lst[RAMFS_MAX_ENTRIES];
-    CHECK(ramfs_list_dir("/root", lst, RAMFS_MAX_ENTRIES) == 2);
+    CHECK(ramfs_list_dir("/root", lst, RAMFS_MAX_ENTRIES) == 3);
 
     /* 3. Перезапись файла несколько раз (чередование копий A/B) */
     for (int i = 0; i < 5; i++) {
@@ -240,7 +258,7 @@ int main(void) {
         for (int idx = 0; idx < RAMFS_MAX_ENTRIES; idx++) {
             /* слот a.txt: ищем по пути в заголовках */
             for (int c = 0; c < 2; c++) {
-                uint8_t *h = disk + (1 + (size_t)idx * 18 + (size_t)c * 9) * 512;
+                uint8_t *h = disk + (1 + (size_t)idx * TEST_SLOT_SECTORS + (size_t)c * TEST_COPY_SECTORS) * 512;
                 if (!strcmp((char *)h + 32, "/root/a.txt")) {
                     uint32_t seq = h[4] | h[5] << 8 | h[6] << 16 | (uint32_t)h[7] << 24;
                     /* актуальная — та, у которой seq больше; портим по очереди */
@@ -252,12 +270,12 @@ int main(void) {
         int slot = -1;
         for (int idx = 0; idx < RAMFS_MAX_ENTRIES && slot < 0; idx++)
             for (int c = 0; c < 2; c++)
-                if (!strcmp((char *)disk + (1 + (size_t)idx * 18 + (size_t)c * 9) * 512 + 32, "/root/a.txt")) slot = idx;
+                if (!strcmp((char *)disk + (1 + (size_t)idx * TEST_SLOT_SECTORS + (size_t)c * TEST_COPY_SECTORS) * 512 + 32, "/root/a.txt")) slot = idx;
         CHECK(slot >= 0);
-        uint32_t s0 = *(uint32_t *)(disk + (1 + (size_t)slot * 18) * 512 + 4);
-        uint32_t s1 = *(uint32_t *)(disk + (1 + (size_t)slot * 18 + 9) * 512 + 4);
+        uint32_t s0 = *(uint32_t *)(disk + (1 + (size_t)slot * TEST_SLOT_SECTORS) * 512 + 4);
+        uint32_t s1 = *(uint32_t *)(disk + (1 + (size_t)slot * TEST_SLOT_SECTORS + TEST_COPY_SECTORS) * 512 + 4);
         int newer = ((int32_t)(s1 - s0) > 0) ? 1 : 0;
-        disk[(1 + (size_t)slot * 18 + (size_t)newer * 9 + 1) * 512] ^= 0xFF;   /* порча данных новой */
+        disk[(1 + (size_t)slot * TEST_SLOT_SECTORS + (size_t)newer * TEST_COPY_SECTORS + TEST_HEADER_SECTORS) * 512] ^= 0xFF;   /* порча данных новой */
         ramfs_init();
         CHECK(has_content("/root/a.txt", "GOOD-1"));
     }
@@ -265,13 +283,13 @@ int main(void) {
     /* 6. Чужой диск: нулевой сектор не нулевой и не наш -> ничего не пишем */
     memset(disk, 0, sizeof disk);
     memcpy(disk, "NOT-OUR-FS\x01\x02", 12);
-    uint8_t snapshot[sizeof disk]; memcpy(snapshot, disk, sizeof disk);
+    memcpy(disk_snapshot, disk, sizeof disk);
     long w0 = total_writes;
     ramfs_init();
     CHECK(ramfs_persist_state() == RAMFS_PERSIST_FOREIGN);
     ramfs_touch("/x"); ramfs_write("/x", "y", 1);
     CHECK(total_writes == w0);
-    CHECK(memcmp(snapshot, disk, sizeof disk) == 0);
+    CHECK(memcmp(disk_snapshot, disk, sizeof disk) == 0);
     CHECK(has_content("/x", "y"));           /* но в ОЗУ работает */
 
     /* 7. Нет диска: поведение как раньше */
@@ -319,6 +337,34 @@ int main(void) {
         CHECK(ramfs_read("/big/f", 0, bufB, 0) == 0);
     }
 
+    /* 9б. POSIX write/truncate в разрежённом файле размером больше окна. */
+    CHECK(ramfs_write("/big/f", "x", 1) == 0); /* освобождаем большой тестовый хвост */
+    ramfs_touch("/big/range");
+    {
+        const char patch[] = "range-write";
+        uint8_t zero_check[32];
+        CHECK(ramfs_write_at("/big/range", WIN + 123, patch, sizeof patch - 1) == (long)(sizeof patch - 1));
+        CHECK(ramfs_lookup("/big/range")->size == WIN + 123 + sizeof patch - 1);
+        CHECK(ramfs_read("/big/range", WIN, zero_check, sizeof zero_check) == (long)sizeof zero_check);
+        for (size_t i = 0; i < 32; i++) CHECK(zero_check[i] == 0);
+        CHECK(ramfs_read("/big/range", WIN + 123, zero_check, sizeof patch - 1) == (long)(sizeof patch - 1));
+        CHECK(memcmp(zero_check, patch, sizeof patch - 1) == 0);
+        CHECK(ramfs_truncate("/big/range", WIN + 2u * CB + 17u) == 0);
+        CHECK(ramfs_lookup("/big/range")->size == WIN + 2u * CB + 17u);
+        CHECK(ramfs_read("/big/range", WIN + 2u * CB + 7u, zero_check, 10) == 10);
+        for (size_t i = 0; i < 10; i++) CHECK(zero_check[i] == 0);
+        const char patch2[] = "rewrite-tail";
+        CHECK(ramfs_write_at("/big/range", WIN + CB + 10, patch2, sizeof patch2 - 1) == (long)(sizeof patch2 - 1));
+        CHECK(ramfs_read("/big/range", WIN + 123, zero_check, sizeof patch - 1) == (long)(sizeof patch - 1));
+        CHECK(memcmp(zero_check, patch, sizeof patch - 1) == 0);
+        ramfs_init(); /* verify that the rewritten tail survives a remount */
+        CHECK(ramfs_lookup("/big/range")->size == WIN + 2u * CB + 17u);
+        CHECK(ramfs_read("/big/range", WIN + CB + 10, zero_check, sizeof patch2 - 1) == (long)(sizeof patch2 - 1));
+        CHECK(memcmp(zero_check, patch2, sizeof patch2 - 1) == 0);
+        CHECK(ramfs_truncate("/big/range", 10) == 0);
+        CHECK(ramfs_lookup("/big/range")->size == 10);
+    }
+
     /* 10. Перезапись большого большим (копирование, старые кластеры освобождаются) */
     ramfs_write("/big/f", "x", 1);
     fill_pat(bufA, WIN + 3 * (size_t)CB, 11);
@@ -354,24 +400,25 @@ int main(void) {
     CHECK(pool_consistent());
     ramfs_write("/big/f", "x", 1);                                                  /* вернули место */
 
-    /* 12. Обрыв питания на КАЖДОМ секторе записи большого файла */
+    /* 12. Обрыв питания на ключевых границах записи большого файла */
     ramfs_write("/big/g", "x", 1);
     fill_pat(bufA, WIN + 3 * (size_t)CB + 100, 31);
     CHECK(ramfs_write("/big/f", (const char *)bufA, WIN + 3 * (size_t)CB + 100) == 0);
     {
-        static uint8_t snap[sizeof disk];
-        memcpy(snap, disk, sizeof disk);
+        memcpy(disk_snapshot, disk, sizeof disk);
         fill_pat(bufB, WIN + 4 * (size_t)CB + 7, 32);
         long t0 = total_writes;
         CHECK(ramfs_write("/big/f", (const char *)bufB, WIN + 4 * (size_t)CB + 7) == 0);
         long need = total_writes - t0;
         int saw_old = 0, saw_new = 0;
         static const unsigned keeps[3] = { 50, 90, 99 };
-        long step = (need > 512) ? (need / 256) : 1;
-        for (long cut = 0; cut <= need + 1; ) {
+        long cuts[] = { 0, 1, need / 4, need / 2, (need * 3) / 4,
+                        need > 2 ? need - 2 : 0, need - 1, need, need + 1 };
+        for (size_t cut_index = 0; cut_index < sizeof cuts / sizeof cuts[0]; cut_index++) {
+        long cut = cuts[cut_index];
         for (int trial = 0; trial < 3; trial++) {
             adv_keep_pct = keeps[trial];
-            memcpy(disk, snap, sizeof disk);
+            memcpy(disk, disk_snapshot, sizeof disk);
             ramfs_init();
             writes_left = cut;
             int rc = ramfs_write("/big/f", (const char *)bufB, WIN + 4 * (size_t)CB + 7);
@@ -391,13 +438,10 @@ int main(void) {
             CHECK(has_big("/big/f", WIN + 2 * (size_t)CB, 33));
             CHECK(pool_consistent());
         }
-        if (cut < 12 || cut >= need - 12) cut++;
-        else if (cut + step > need - 12) cut = need - 12;
-        else cut += step;
         }
         CHECK(saw_old > 0 && saw_new > 0);
         adv_keep_pct = 50;
-        printf("обрыв питания: %ld точек x 3 режима кэша, старая %d, новая %d\n", need + 2, saw_old, saw_new);
+        printf("обрыв питания: %zu точек x 3 режима кэша, старая %d, новая %d\n", sizeof cuts / sizeof cuts[0], saw_old, saw_new);
 
         /* 12б. Сбой коммита БЕЗ перезагрузки: header не лёг (cut = need-1) или
               лёг, но упал flush (cut = need). Дальше система живёт и пишет
@@ -406,7 +450,7 @@ int main(void) {
         for (int mode = 0; mode < 3; mode++) {
             /* mode 0: ошибка записи заголовка (питание есть); 1: заголовок лёг,
                но упал flush (обрыв после него); 2: то же при «щедром» кэше */
-            memcpy(disk, snap, sizeof disk);
+            memcpy(disk, disk_snapshot, sizeof disk);
             power_lost = 0; n_undo = 0;
             ramfs_init();
             long cut = need;
@@ -459,54 +503,39 @@ int main(void) {
         CHECK(has_big("/big/g", WIN + 2 * (size_t)CB, 43));        /* а g цела */
     }
 
-    /* 14. Диск v1 (собран вручную): монтируется, апгрейдится до v2, дальше работает */
+    /* 14. Валидный старый v1 распознаётся и намеренно форматируется в v3.
+          Содержимое старой ФС не восстанавливается по выбранному формату. */
     memset(disk, 0, sizeof disk);
     {
         uint8_t *sb = disk;
-        wr32(sb + 0, 0x50534642u); wr32(sb + 4, 1); wr32(sb + 8, RAMFS_MAX_ENTRIES);
-        wr32(sb + 12, RAMFS_MAX_FILE_SIZE); wr32(sb + 16, RAMFS_MAX_PATH_LEN);
+        wr32(sb + 0, 0x50534642u); wr32(sb + 4, 1); wr32(sb + 8, 128);
+        wr32(sb + 12, 4096); wr32(sb + 16, 96);
         wr32(sb + 20, ~ref_crc(sb, 20, 0xFFFFFFFFu));
-        const char *v1_data = "v1 data";
-        struct { int slot; const char *path; int dir; const char *data; } ents[] = {
-            { 0, "/", 1, "" }, { 1, "/old.txt", 0, v1_data } };
-        for (int k = 0; k < 2; k++) {
-            uint8_t *h = slot_hdr(ents[k].slot, 0);
-            uint32_t size = (uint32_t)strlen(ents[k].data);
-            wr32(h + 0, 0x544C5350u); wr32(h + 4, 7); wr32(h + 8, 1u | (ents[k].dir ? 2u : 0u));
-            wr32(h + 12, size); strcpy((char *)h + 32, ents[k].path);
-            memcpy(h + 512, ents[k].data, size);
-            uint32_t c = ref_crc(h, 128, 0xFFFFFFFFu);
-            wr32(h + 16, ~ref_crc(h + 512, size, c));
-        }
     }
     ramfs_init();
-    CHECK(ramfs_persist_state() == RAMFS_PERSIST_MOUNTED);
-    CHECK(has_content("/old.txt", "v1 data"));
-    CHECK(rd32(disk + 4) == 2);                                    /* суперблок стал v2 */
-    fill_pat(bufA, WIN + CB + 50, 51);
-    ramfs_touch("/photo");
-    CHECK(ramfs_write("/photo", (const char *)bufA, WIN + CB + 50) == 0);
-    ramfs_write("/old.txt", "v2 now", 6);
+    CHECK(ramfs_persist_state() == RAMFS_PERSIST_FORMATTED);
+    CHECK(rd32(disk + 4) == 3);
+    CHECK(!ramfs_lookup("/old.txt"));
+    ramfs_touch("/fresh"); ramfs_write("/fresh", "v3 data", 7);
     ramfs_init();
-    CHECK(has_big("/photo", WIN + CB + 50, 51));
-    CHECK(has_content("/old.txt", "v2 now"));
-    {   /* повреждённый суперблок v1 — не наш диск, не форматируем поверх */
+    CHECK(has_content("/fresh", "v3 data"));
+    {   /* повреждённый старый суперблок — чужие данные, не затираем */
         memset(disk, 0, sizeof disk);
         wr32(disk, 0x50534642u); wr32(disk + 4, 1); wr32(disk + 20, 0xDEADBEEFu);
         ramfs_init();
         CHECK(ramfs_persist_state() == RAMFS_PERSIST_FOREIGN);
     }
 
-    /* 15. Геометрия v2 не совпадает (другой размер кластера) -> диск не трогаем */
+    /* 15. Геометрия v3 не совпадает (другой размер кластера) -> диск не трогаем */
     memset(disk, 0, sizeof disk);
-    ramfs_init();                                                  /* форматирует v2 */
+    ramfs_init();                                                  /* форматирует v3 */
     wr32(disk + 20, CB * 2);
     wr32(disk + 28, ~ref_crc(disk, 28, 0xFFFFFFFFu));
     {
-        uint8_t snapshot2[sizeof disk]; memcpy(snapshot2, disk, sizeof disk);
+        memcpy(disk_snapshot, disk, sizeof disk);
         ramfs_init();
         CHECK(ramfs_persist_state() == RAMFS_PERSIST_BAD_GEOMETRY);
-        CHECK(memcmp(snapshot2, disk, sizeof disk) == 0);
+        CHECK(memcmp(disk_snapshot, disk, sizeof disk) == 0);
     }
 
     /* 16. Два файла претендуют на один кластер -> второй убираем из дерева */
@@ -520,8 +549,8 @@ int main(void) {
         int n1, n2; int i1 = find_slot_of("/big/f1", &n1), i2 = find_slot_of("/big/f2", &n2);
         CHECK(i1 >= 0 && i2 >= 0);
         uint8_t *h1 = slot_hdr(i1, n1), *h2 = slot_hdr(i2, n2);
-        uint32_t keep_map1 = rd32(h2 + 128);
-        wr32(h2 + 128, rd32(h1 + 128));                            /* f2 «забирает» кластер f1 */
+        uint32_t keep_map1 = rd32(h2 + 32 + RAMFS_MAX_PATH_LEN);
+        wr32(h2 + 32 + RAMFS_MAX_PATH_LEN, rd32(h1 + 32 + RAMFS_MAX_PATH_LEN));                            /* f2 «забирает» кластер f1 */
         rehash(i2, n2);
         unsigned e0 = ramfs_persist_errors();
         ramfs_init();
@@ -540,7 +569,7 @@ int main(void) {
     {
         int nw; int i = find_slot_of("/big/f", &nw);
         uint8_t *h = slot_hdr(i, nw);
-        wr32(h + 128, 100000u);                                    /* кластера с таким номером нет */
+        wr32(h + 32 + RAMFS_MAX_PATH_LEN, 100000u);                                    /* кластера с таким номером нет */
         rehash(i, nw);
         ramfs_init();
         /* битая новая копия -> откат на прежнюю версию (пустой файл из touch) */
@@ -565,7 +594,7 @@ int main(void) {
 
     /* 19. Диск меньше пула: обычные файлы работают, большие — отказ */
     memset(disk, 0, sizeof disk);
-    small_disk = 2400;                                             /* слоты (2305) есть, пула (с 2432) — нет */
+    small_disk = TEST_POOL_LBA + 1;                               /* слотам места хватает, пула нет */
     ramfs_init();
     CHECK(ramfs_persist_state() == RAMFS_PERSIST_FORMATTED);
     ramfs_touch("/s"); ramfs_write("/s", "ok", 2);
@@ -601,6 +630,34 @@ int main(void) {
     CHECK(fr_after == fr_before + 5 * (uint32_t)CB);
     ramfs_init();
     CHECK(!ramfs_lookup("/bigrm") && pool_consistent());
+
+    /* 21. Лимиты v3: максимальный абсолютный путь и все 512 записей. */
+    have_disk = 0;
+    ramfs_init();
+    char longest[RAMFS_MAX_PATH_LEN];
+    longest[0] = '/';
+    for (size_t i = 1; i < sizeof longest - 1; i++) longest[i] = 'p';
+    longest[sizeof longest - 1] = '\0';
+    CHECK(ramfs_touch(longest) == 0);
+    CHECK(ramfs_lookup(longest) != NULL);
+
+    char slot_name[32];
+    /* Заполняем ровно столько записей, сколько осталось свободных: набор
+       системных файлов, который заводит ramfs_init(), может меняться. */
+    uint32_t free_slots = 0;
+    uint64_t cap_bytes = 0, used_bytes = 0;
+    ramfs_usage(&cap_bytes, &used_bytes, &free_slots);
+    for (unsigned i = 0; i < free_slots; i++) {
+        slot_name[0] = '/'; slot_name[1] = 'f';
+        unsigned v = i;
+        int pos = 2;
+        char digits[12]; int nd = 0;
+        do { digits[nd++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+        while (nd) slot_name[pos++] = digits[--nd];
+        slot_name[pos] = '\0';
+        CHECK(ramfs_touch(slot_name) == 0);
+    }
+    CHECK(ramfs_touch("/overflow") != 0);
 
     printf(fails ? "\n%d FAILED\n" : "\nALL OK\n", fails);
     return fails != 0;

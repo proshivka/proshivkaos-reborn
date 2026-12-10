@@ -98,6 +98,7 @@ static int create_entry(const char *path, int is_dir) {
     str_copy(e->path, norm, sizeof(e->path));
     extract_name(norm, e->name, sizeof(e->name));
     e->is_dir = is_dir;
+    e->is_symlink = 0;
     e->size = 0;
     e->used = 1;
     ramfs_persist_save(g_entries, (size_t)(e - g_entries));
@@ -120,8 +121,30 @@ void ramfs_init(void) {
     /* Корень и базовые системные каталоги обязаны быть всегда. */
     create_entry("/", 1);
     create_entry("/bin", 1);
+    create_entry("/etc", 1);
     create_entry("/var", 1);
     create_entry("/tmp", 1);
+
+    /* Опознавательные файлы системы. Их читают libc-программы:
+     * /etc/os-release — «какая это система», /etc/passwd — getpwuid_r()
+     * для имени пользователя. Заводим только если файла ещё нет, чтобы не
+     * затирать то, что пользователь отредактировал на диске. */
+    if (!ramfs_lookup("/etc/os-release")) {
+        static const char os_release[] =
+            "NAME=\"proshivkaOS\"\n"
+            "PRETTY_NAME=\"proshivkaOS NEXT " PROSHIVKAOS_VERSION "\"\n"
+            "ID=proshivkaos\n"
+            "VERSION_ID=\"" PROSHIVKAOS_VERSION "\"\n"
+            "HOME_URL=\"https://github.com/proshivkaos\"\n";
+        create_entry("/etc/os-release", 0);
+        ramfs_write("/etc/os-release", os_release, sizeof(os_release) - 1u);
+    }
+    if (!ramfs_lookup("/etc/passwd")) {
+        static const char passwd[] =
+            "root:x:0:0:root:/:/bin/sh\n";
+        create_entry("/etc/passwd", 0);
+        ramfs_write("/etc/passwd", passwd, sizeof(passwd) - 1u);
+    }
 
     /* Приветственный файл — только на пустой системе (первый запуск или
        нет диска), чтобы не воскрешать то, что пользователь изменил. */
@@ -133,6 +156,29 @@ void ramfs_init(void) {
 
 int ramfs_touch(const char *path) { return create_entry(path, 0); }
 int ramfs_mkdir(const char *path) { return create_entry(path, 1); }
+
+int ramfs_symlink(const char *target, const char *path) {
+    if (!target || !path) return -1;
+    size_t n = str_len(target);
+    if (!n || n >= RAMFS_MAX_PATH_LEN || create_entry(path, 0) != 0) return -1;
+    char norm[RAMFS_MAX_PATH_LEN]; normalize_path(path, norm, sizeof(norm));
+    ramfs_file_t *e = find_slot(norm);
+    if (!e || e->is_dir || e->size) return -1;
+    for (size_t i = 0; i < n; ++i) e->data[i] = (uint8_t)target[i];
+    e->data[n] = 0; e->size = n; e->is_symlink = 1;
+    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    return 0;
+}
+
+long ramfs_readlink(const char *path, char *buf, size_t size) {
+    char norm[RAMFS_MAX_PATH_LEN]; normalize_path(path, norm, sizeof(norm));
+    ramfs_file_t *e = find_slot(norm);
+    if (!e) return -1;
+    if (!e->is_symlink) return -2;
+    size_t n = e->size < size ? e->size : size;
+    for (size_t i = 0; i < n; ++i) buf[i] = (char)e->data[i];
+    return (long)n;
+}
 
 static int dir_has_children(const char *norm_dir) {
     for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) {
@@ -155,6 +201,7 @@ int ramfs_rm(const char *path) {
 
     e->used = 0;
     e->is_dir = 0;
+    e->is_symlink = 0;
     e->size = 0;
     e->path[0] = '\0';
     e->name[0] = '\0';
@@ -219,7 +266,7 @@ int ramfs_write(const char *path, const char *data, size_t len) {
     normalize_path(path, norm, sizeof(norm));
 
     ramfs_file_t *e = find_slot(norm);
-    if (!e || e->is_dir) return -1;
+    if (!e || e->is_dir || e->is_symlink) return -1;
 
     if (len > RAMFS_MAX_FILE_SIZE) {
         /* Большой файл: хвост уходит прямо на диск. Не вышло — старое
@@ -265,8 +312,163 @@ long ramfs_read(const char *path, size_t off, void *buf, size_t len) {
     return (long)len;
 }
 
+/* ---------------- Потоковая запись ---------------- */
+/* Состояние одно на систему: zip/unzip пишут по одному файлу за раз. */
+static int    g_stream_open;
+static int    g_stream_big;
+static size_t g_stream_index;
+static size_t g_stream_off;
+static char   g_stream_path[RAMFS_MAX_PATH_LEN];
+
+int ramfs_stream_begin(const char *path) {
+    if (g_stream_open || !path) return -1;
+
+    char norm[RAMFS_MAX_PATH_LEN];
+    normalize_path(path, norm, sizeof(norm));
+    if (!find_slot(norm) && create_entry(norm, 0) != 0) return -1;
+
+    ramfs_file_t *e = find_slot(norm);
+    if (!e || e->is_dir || e->is_symlink) return -1;
+    if (ramfs_truncate(norm, 0) != 0) return -1;
+
+    e = find_slot(norm);
+    if (!e) return -1;
+    g_stream_open  = 1;
+    g_stream_big   = 0;
+    g_stream_index = (size_t)(e - g_entries);
+    g_stream_off   = 0;
+    str_copy(g_stream_path, norm, sizeof(g_stream_path));
+
+    if (ramfs_persist_big_ok()) {
+        if (ramfs_persist_stream_begin(g_entries, g_stream_index) != 0) {
+            g_stream_open = 0;
+            g_stream_path[0] = '\0';
+            return -1;
+        }
+        g_stream_big = 1;
+    }
+    return 0;
+}
+
+int ramfs_stream_write(const void *buf, size_t len) {
+    if (!g_stream_open) return -1;
+    if (!len) return 0;
+    if (!buf) return -1;
+
+    if (g_stream_big) {
+        if (ramfs_persist_stream_write(g_entries, (const uint8_t *)buf, len) != 0)
+            return -1;
+        g_stream_off += len;
+        return 0;
+    }
+
+    if (g_stream_off + len > RAMFS_MAX_FILE_SIZE) return -1;
+    ramfs_file_t *e = &g_entries[g_stream_index];
+    const uint8_t *p = (const uint8_t *)buf;
+    for (size_t i = 0; i < len; i++) e->data[g_stream_off + i] = p[i];
+    g_stream_off += len;
+    e->size = g_stream_off;
+    ramfs_persist_save(g_entries, g_stream_index);
+    return 0;
+}
+
+int ramfs_stream_end(void) {
+    if (!g_stream_open) return -1;
+
+    int rc = 0;
+    if (g_stream_big) {
+        rc = ramfs_persist_stream_end(g_entries, g_stream_index);
+    } else {
+        g_entries[g_stream_index].size = g_stream_off;
+        ramfs_persist_save(g_entries, g_stream_index);
+    }
+    g_stream_open = 0;
+    g_stream_big  = 0;
+    /* При ошибке путь оставляем: abort() должен удалить недописанный файл. */
+    if (rc == 0) g_stream_path[0] = '\0';
+    return rc;
+}
+
+void ramfs_stream_abort(void) {
+    if (g_stream_open && g_stream_big) ramfs_persist_stream_abort();
+    g_stream_open = 0;
+    g_stream_big  = 0;
+    g_stream_off  = 0;
+    if (g_stream_path[0]) {
+        char path[RAMFS_MAX_PATH_LEN];
+        str_copy(path, g_stream_path, sizeof(path));
+        g_stream_path[0] = '\0';
+        ramfs_rm_force(path);
+    }
+}
+
+long ramfs_write_at(const char *path, size_t off, const void *buf, size_t len) {
+    char norm[RAMFS_MAX_PATH_LEN];
+    normalize_path(path, norm, sizeof(norm));
+    ramfs_file_t *e = find_slot(norm);
+    if (!e || e->is_dir || e->is_symlink || (len && !buf)) return -1;
+    if (len == 0) return 0;
+    if (off > RAMFS_MAX_BIG_SIZE || len > RAMFS_MAX_BIG_SIZE - off) return -2;
+
+    size_t end = off + len;
+    size_t new_size = end > e->size ? end : e->size;
+    if (new_size > RAMFS_MAX_FILE_SIZE) {
+        int rc = ramfs_persist_rewrite(g_entries, (size_t)(e - g_entries),
+                                       off, buf, len, new_size);
+        return rc == 0 ? (long)len : rc;
+    }
+
+    /* Файл остаётся в inline-окне: sparse gap обнуляется до применения write. */
+    if (off > e->size)
+        for (size_t i = e->size; i < off; i++) e->data[i] = 0;
+    const uint8_t *src = (const uint8_t *)buf;
+    for (size_t i = 0; i < len; i++) e->data[off + i] = src[i];
+    if (end > e->size) e->size = end;
+    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    return (long)len;
+}
+
+int ramfs_truncate(const char *path, size_t size) {
+    char norm[RAMFS_MAX_PATH_LEN];
+    normalize_path(path, norm, sizeof(norm));
+    ramfs_file_t *e = find_slot(norm);
+    if (!e || e->is_dir || e->is_symlink) return -1;
+    if (size > RAMFS_MAX_BIG_SIZE) return -2;
+    if (size == e->size) return 0;
+
+    if (size > RAMFS_MAX_FILE_SIZE || e->size > RAMFS_MAX_FILE_SIZE) {
+        return ramfs_persist_rewrite(g_entries, (size_t)(e - g_entries),
+                                     0, NULL, 0, size);
+    }
+
+    if (size > e->size)
+        for (size_t i = e->size; i < size; i++) e->data[i] = 0;
+    else
+        for (size_t i = size; i < e->size; i++) e->data[i] = 0;
+    e->size = size;
+    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    return 0;
+}
+
 void ramfs_space(uint32_t *free_bytes, uint32_t *total_bytes) {
     ramfs_persist_space(free_bytes, total_bytes);
+}
+
+void ramfs_usage(uint64_t *capacity_bytes, uint64_t *used_bytes,
+                 uint32_t *free_entries) {
+    uint64_t capacity = (uint64_t)RAMFS_MAX_ENTRIES * RAMFS_MAX_FILE_SIZE;
+    uint64_t used = 0;
+    uint32_t free_slots = 0;
+    for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) {
+        if (!g_entries[i].used) { free_slots++; continue; }
+        if (g_entries[i].is_dir || g_entries[i].is_symlink) continue;
+        size_t inline_len = g_entries[i].size;
+        if (inline_len > RAMFS_MAX_FILE_SIZE) inline_len = RAMFS_MAX_FILE_SIZE;
+        used += (uint64_t)inline_len;
+    }
+    if (capacity_bytes) *capacity_bytes = capacity;
+    if (used_bytes) *used_bytes = used;
+    if (free_entries) *free_entries = free_slots;
 }
 
 const ramfs_file_t *ramfs_lookup(const char *path) {
