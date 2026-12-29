@@ -373,6 +373,7 @@ else ifeq ($(ARCH),x86_64)
       arch/x86_64/rtw8821ce.c \
       arch/x86_64/rtw8821ce_fw.c \
       arch/x86/rtc.c \
+      arch/x86/pit.c \
       arch/x86/pci.c \
       arch/x86/entropy.c \
       hal/hal_time_x86.c
