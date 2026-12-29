@@ -154,6 +154,14 @@ typedef struct pos_api {
 
     /* --- Время (добавлено в 1.0+) --- */
     uint64_t (*uptime_s)(void);   /* секунд с запуска системы */
+
+    /* --- Потоковая запись в RamFS (добавлено в 1.0+) ---
+     * Нужна для установки больших файлов (пакеты, архивы) без буфера
+     * размером со весь файл. Одновременно открыт один поток. */
+    int  (*fs_stream_begin)(const char *path);
+    int  (*fs_stream_write)(const void *data, size_t len);
+    int  (*fs_stream_end)(void);
+    void (*fs_stream_abort)(void);
 } pos_api_t;
 
 #ifdef POS_APP_STANDALONE
@@ -319,6 +327,49 @@ static inline int app_fs_rm(const char *path) {
 static inline int app_fs_rename(const char *old_path, const char *new_path) {
     const pos_api_t *api = pos_api_get();
     return (api && api->fs_rename) ? api->fs_rename(old_path, new_path) : -1;
+}
+
+/* Потоковая запись файла: begin создаёт/усекает, write дописывает,
+ * end фиксирует размер, abort удаляет недописанный файл. Поля добавлены
+ * в конец pos_api_t, поэтому перед чтением проверяется размер таблицы. */
+static inline int app_fs_stream_available(void) {
+    const pos_api_t *api = pos_api_get();
+    return api && api->size >= offsetof(pos_api_t, fs_stream_abort) +
+                                  sizeof(api->fs_stream_abort) &&
+           api->fs_stream_begin && api->fs_stream_write &&
+           api->fs_stream_end && api->fs_stream_abort;
+}
+
+static inline int app_fs_stream_begin(const char *path) {
+    const pos_api_t *api = pos_api_get();
+    if (!api || api->size < offsetof(pos_api_t, fs_stream_begin) +
+                           sizeof(api->fs_stream_begin) || !api->fs_stream_begin)
+        return -1;
+    return api->fs_stream_begin(path);
+}
+
+static inline int app_fs_stream_write(const void *data, size_t len) {
+    const pos_api_t *api = pos_api_get();
+    if (!api || api->size < offsetof(pos_api_t, fs_stream_write) +
+                           sizeof(api->fs_stream_write) || !api->fs_stream_write)
+        return -1;
+    return api->fs_stream_write(data, len);
+}
+
+static inline int app_fs_stream_end(void) {
+    const pos_api_t *api = pos_api_get();
+    if (!api || api->size < offsetof(pos_api_t, fs_stream_end) +
+                           sizeof(api->fs_stream_end) || !api->fs_stream_end)
+        return -1;
+    return api->fs_stream_end();
+}
+
+static inline void app_fs_stream_abort(void) {
+    const pos_api_t *api = pos_api_get();
+    if (!api || api->size < offsetof(pos_api_t, fs_stream_abort) +
+                           sizeof(api->fs_stream_abort) || !api->fs_stream_abort)
+        return;
+    api->fs_stream_abort();
 }
 
 /* Система */

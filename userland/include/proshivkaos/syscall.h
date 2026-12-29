@@ -15,6 +15,53 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Negative syscall results use these Linux-style errno numbers. */
+#define POS_EPERM        1
+#define POS_ENOENT       2
+#define POS_ESRCH        3
+#define POS_EINTR        4
+#define POS_EIO           5
+#define POS_E2BIG         7
+#define POS_ENOEXEC       8
+#define POS_EBADF         9
+#define POS_ECHILD       10
+#define POS_EAGAIN       11
+#define POS_ENOMEM       12
+#define POS_EACCES       13
+#define POS_EFAULT       14
+#define POS_EBUSY        16
+#define POS_EEXIST       17
+#define POS_ENOTDIR      20
+#define POS_EISDIR       21
+#define POS_EINVAL       22
+#define POS_ENFILE       23
+#define POS_EMFILE       24
+#define POS_ENOTTY       25
+#define POS_EFBIG        27
+#define POS_ENOSPC       28
+#define POS_ESPIPE       29
+#define POS_EPIPE        32
+#define POS_ERANGE       34
+#define POS_ENAMETOOLONG 36
+#define POS_ENOLCK       37
+#define POS_ENOSYS       38
+#define POS_ENOTEMPTY    39
+#define POS_ELOOP        40
+#define POS_ENODATA      61
+#define POS_EOVERFLOW    75
+#define POS_EMSGSIZE     90
+#define POS_EAFNOSUPPORT 97
+#define POS_ENOTSOCK     88
+#define POS_EPROTONOSUPPORT 93
+#define POS_ENOTSUP      95
+#define POS_ECONNRESET   104
+#define POS_ENOTCONN     107
+#define POS_EISCONN      106
+#define POS_ECONNREFUSED 111
+#define POS_EHOSTUNREACH 113
+#define POS_EINPROGRESS  115
+#define POS_ETIMEDOUT    110
+
 #define POS_SYS_WRITE          1u
 #define POS_SYS_EXIT           2u
 #define POS_SYS_READ           3u
@@ -97,7 +144,34 @@
 #define POS_SYS_FCHDIR          80u
 #define POS_SYS_MKDIRAT         81u
 #define POS_SYS_RENAMEAT        82u
+#define POS_SYS_SOCKET          83u
+#define POS_SYS_CONNECT         84u
+#define POS_SYS_SEND            85u
+#define POS_SYS_RECV            86u
+#define POS_SYS_SHUTDOWN        87u
+#define POS_SYS_NET_RESOLVE     88u
 #define POS_WNOHANG             1u
+
+/* Minimal IPv4 stream-socket ABI. This is intentionally not Linux-compatible
+ * yet: one kernel TCP control block is available, so only one connected
+ * stream exists system-wide. Addresses and ports are host-order fields. */
+#define POS_AF_INET             2
+#define POS_SOCK_STREAM         1
+#define POS_SOCK_NONBLOCK        0x800
+#define POS_SOCK_CLOEXEC         0x80000
+#define POS_IPPROTO_TCP         6
+#define POS_MSG_DONTWAIT        0x40
+#define POS_SHUT_RD             0
+#define POS_SHUT_WR             1
+#define POS_SHUT_RDWR           2
+struct pos_sockaddr_in {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint8_t  sin_addr[4];
+    uint8_t  sin_zero[8];
+};
+_Static_assert(sizeof(struct pos_sockaddr_in) == 16,
+               "pos_sockaddr_in ABI size mismatch");
 
 /* Filesystem statistics. Layout matches musl's x86_64 `struct statfs`, so the
  * kernel can write it directly into a libc buffer (statvfs/statfs and
@@ -646,6 +720,32 @@ static inline long pos_renameat(int olddirfd, const char *oldpath,
 }
 static inline long pos_rename(const char *oldpath, const char *newpath) {
     return pos_renameat(POS_AT_FDCWD, oldpath, POS_AT_FDCWD, newpath);
+}
+
+/* IPv4 TCP socket calls. Errors are returned as negative POSIX errno values. */
+static inline long pos_socket(int domain, int type, int protocol) {
+    return pos_syscall3(POS_SYS_SOCKET, domain, type, protocol);
+}
+static inline long pos_connect(int fd, const struct pos_sockaddr_in *address) {
+    return pos_syscall3(POS_SYS_CONNECT, fd,
+                        (long)(uintptr_t)address,
+                        (long)sizeof(*address));
+}
+static inline long pos_send(int fd, const void *buffer, size_t length, int flags) {
+    return pos_syscall4(POS_SYS_SEND, fd, (long)(uintptr_t)buffer,
+                        (long)length, flags);
+}
+static inline long pos_recv(int fd, void *buffer, size_t length, int flags) {
+    return pos_syscall4(POS_SYS_RECV, fd, (long)(uintptr_t)buffer,
+                        (long)length, flags);
+}
+static inline long pos_shutdown(int fd, int how) {
+    return pos_syscall2(POS_SYS_SHUTDOWN, fd, how);
+}
+static inline long pos_net_resolve(const char *hostname, uint8_t ipv4[4]) {
+    return pos_syscall2(POS_SYS_NET_RESOLVE,
+                        (long)(uintptr_t)hostname,
+                        (long)(uintptr_t)ipv4);
 }
 
 #endif

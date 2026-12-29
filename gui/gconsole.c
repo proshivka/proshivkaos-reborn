@@ -281,3 +281,77 @@ void gconsole_render(gconsole_t *gc) {
         for (int c = 0; c < cols; c++)
             put_cell(gc, use_shadow, full, cx, cy, cell_w, cell_h, scale, r, c, ' ', gc->bg);
 }
+
+/* ---- где изменилось -------------------------------------------------------
+ *
+ * Сравнивает то, что консоль нарисовала в прошлый раз (тень), с тем, что она
+ * нарисовала бы сейчас, и находит первую и последнюю отличающиеся строки. WM по
+ * этому перерисовывает не всё окно, а только полосу от строки выше первой до строки
+ * ниже последней: сглаженный глиф выступает за свою клетку не больше чем на строку.
+ *
+ * Возвращает: 1 — отличия есть, top_y и bottom_y — полоса в пикселях
+ *                 (*bottom_y == -1: до самого низа области содержимого и дальше);
+ *             0 — тени нет или она от другой геометрии (нужна полная отрисовка);
+ *            -1 — на экране уже всё как надо. */
+int gconsole_dirty_span(gconsole_t *gc, int *top_y, int *bottom_y) {
+    int cx, cy, cw, chh;
+    content_rect(gc, &cx, &cy, &cw, &chh);
+    int scale = effective_scale(gc);
+    int cell_w = hal_gfx_cell_w(scale);
+    int cell_h = FONT_H * scale;
+    int cols = cw / cell_w, rows = chh / cell_h;
+    if (cols < 1 || rows < 1) return -1;
+
+    int use_shadow = (cols <= GC_SHADOW_COLS && rows <= GC_SHADOW_ROWS);
+    if (!use_shadow || !gc->shadow_valid ||
+        gc->shadow_x != cx || gc->shadow_y != cy ||
+        gc->shadow_cols != cols || gc->shadow_rows != rows ||
+        gc->shadow_scale != scale || gc->shadow_bg != gc->bg)
+        return 0;
+
+    int total_visual = 0;
+    for (int i = 0; i < gc->line_count; i++)
+        total_visual += wrapped_row_count(gc->line_len[i], cols);
+    int skip = (total_visual > rows) ? (total_visual - rows) : 0;
+
+    int counter = 0, emitted = 0, first = rows, last = -1;
+    for (int i = 0; i < gc->line_count && emitted < rows; i++) {
+        int len = gc->line_len[i];
+        int chunks = wrapped_row_count(len, cols);
+        for (int k = 0; k < chunks && emitted < rows; k++) {
+            if (counter >= skip) {
+                int start = k * cols;
+                int chunk_len = len - start;
+                if (chunk_len > cols) chunk_len = cols;
+                if (chunk_len < 0) chunk_len = 0;
+                for (int c = 0; c < cols; c++) {
+                    uint16_t ch = (c < chunk_len) ? gc->lines[i][start + c] : ' ';
+                    uint8_t fg = (c < chunk_len) ? gc->color[i][start + c] : gc->bg;
+                    if (gc->shadow_ch[emitted][c] != ch || (ch != ' ' && gc->shadow_fg[emitted][c] != fg)) {
+                        if (emitted < first) first = emitted;
+                        if (emitted > last) last = emitted;
+                        break;
+                    }
+                }
+                emitted++;
+            }
+            counter++;
+        }
+    }
+    for (int r = emitted; r < rows; r++) {          /* пустой хвост под последней строкой */
+        for (int c = 0; c < cols; c++)
+            if (gc->shadow_ch[r][c] != ' ') {
+                if (r < first) first = r;
+                if (r > last) last = r;
+                break;
+            }
+    }
+    if (last < 0) return -1;
+
+    *top_y = cy + (first > 0 ? first - 1 : 0) * cell_h;
+    *bottom_y = (last + 1 >= rows - 1) ? -1 : cy + (last + 2) * cell_h;
+    return 1;
+}
+
+/* WM выставляет сам: после перерисовки полосы тень снова описывает экран. */
+void gconsole_set_valid(gconsole_t *gc, int valid) { gc->shadow_valid = valid ? 1 : 0; }

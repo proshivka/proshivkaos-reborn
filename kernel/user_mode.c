@@ -13,45 +13,11 @@
 #include "../arch/x86/ports.h"
 #include "../userland/include/proshivkaos/syscall.h"
 #include "../net/entropy.h"
+#include "../net/tcp.h"
+#include "../net/dns.h"
+#include "../net/netcore.h"
 
 #if defined(__x86_64__)
-
-#define POS_EPERM       1
-#define POS_ESRCH       3
-#define POS_E2BIG        7
-#define POS_ENOEXEC      8
-#define POS_ECHILD       10
-#define POS_EACCES      13
-#define POS_EPIPE       32
-#define POS_EINPROGRESS 115
-#define POS_ENOENT      2
-#define POS_EIO         5
-#define POS_EBADF       9
-#define POS_ENOTTY      25
-#define POS_ELOOP       40
-#define POS_EAGAIN      11
-#define POS_ENOMEM      12
-#define POS_EFAULT      14
-#define POS_EBUSY       16
-#define POS_EINVAL      22
-#define POS_EMFILE      24
-#define POS_ESPIPE      29
-#define POS_ENOSYS      38
-#define POS_ENOTSUP     95
-#define POS_EEXIST      17
-#define POS_EOVERFLOW   75
-#define POS_ENAMETOOLONG 36
-#define POS_EINTR       4
-#define POS_ETIMEDOUT   110
-#define POS_EFBIG       27
-#define POS_EISDIR      21
-#define POS_ENOTDIR     20
-#define POS_ENOTEMPTY   39
-#define POS_ENOSPC      28
-#define POS_ENFILE      23
-#define POS_ENODATA     61
-#define POS_ENOLCK      37
-#define POS_ERANGE      34
 
 #define USER_FD_FIRST   3
 #define USER_FD_COUNT   16
@@ -172,7 +138,8 @@ typedef struct {
     uint8_t nonblock;
     uint8_t cloexec;
     uint8_t description;
-    uint8_t reserved_fd[3];
+    uint8_t socket_id; /* 1 = the single kernel TCP stream control block */
+    uint8_t reserved_fd[2];
     char path[RAMFS_MAX_PATH_LEN];
 } user_fd_t;
 
@@ -190,6 +157,9 @@ volatile uint64_t x86_64_user_exit_code;
 static vm_space_t *g_current_user_space;
 static volatile int g_user_active;
 static user_fd_t g_user_fds[USER_FD_COUNT];
+/* net/tcp.c currently owns one global TCP control block. */
+static uint16_t g_user_tcp_socket_refs;
+static uint8_t g_user_tcp_socket_connected;
 typedef struct { uint8_t used; uint8_t refs; uint16_t reserved; uint64_t offset; } user_open_desc_t;
 static user_open_desc_t g_user_open_desc[USER_FD_COUNT];
 #define USER_PIPE_MAX 8u
@@ -355,6 +325,9 @@ static int user_thread_exit(x86_64_trap_frame_t *frame, uint32_t status, int gro
 static void user_waiters_refresh(void);
 static void user_console_input_fill(void);
 static void user_lock_release_path(const char *path);
+static void user_socket_ref_add(void);
+static void user_socket_ref_drop(void);
+static void user_tcp_socket_reset(void);
 static void user_set_status_flags(unsigned idx,int nonblock,int append);
 static int64_t user_poll_scan(uint64_t address, uint64_t nfds);
 static void user_thread_wake(user_thread_t *thread, int64_t result, int restart);
@@ -993,6 +966,8 @@ static void user_process_close_fds(void) {
                 user_pipe_wake_waiters((unsigned)fd->pipe_id);
                 if (!g_user_pipes[pi].readers && !g_user_pipes[pi].writers) g_user_pipes[pi].used = 0;
             }
+        } else if (fd->socket_id) {
+            user_socket_ref_drop();
         } else {
             user_lock_release_path(fd->path);
             unsigned od = fd->description;
@@ -1042,6 +1017,8 @@ static int64_t user_fork(x86_64_trap_frame_t *frame) {
                 if (child->fd_table[i].pipe_end) g_user_pipes[pi].writers++;
                 else g_user_pipes[pi].readers++;
             }
+        } else if (child->fd_table[i].socket_id) {
+            user_socket_ref_add();
         } else {
             unsigned od = child->fd_table[i].description;
             if (od < USER_FD_COUNT && g_user_open_desc[od].used) g_user_open_desc[od].refs++;
@@ -1628,10 +1605,12 @@ static int user_fd_index(uint64_t fd) {
 }
 
 static void user_fds_reset(void) {
+    user_tcp_socket_reset();
     for (unsigned i = 0; i < USER_FD_COUNT; i++) {
         g_user_fds[i].used = 0;
         g_user_fds[i].is_dir = 0; g_user_fds[i].writable = 0; g_user_fds[i].readable = 0; g_user_fds[i].append = 0;
         g_user_fds[i].description = 0;
+        g_user_fds[i].socket_id = 0;
         g_user_open_desc[i].used=0; g_user_open_desc[i].refs=0; g_user_open_desc[i].offset=0;
         g_user_fds[i].path[0] = '\0';
     }
@@ -1656,6 +1635,154 @@ static int user_copy_string(uint64_t address, char *out, size_t capacity) {
     }
     out[capacity - 1] = '\0';
     return -POS_EINVAL; /* path/string was not terminated within the limit */
+}
+
+static int user_socket_index(uint64_t fd) {
+    int idx = user_fd_index(fd);
+    return (idx >= 0 && g_user_fds[idx].socket_id == 1u) ? idx : -1;
+}
+
+static void user_tcp_socket_reset(void) {
+    if (g_user_tcp_socket_connected) tcp_close();
+    g_user_tcp_socket_connected = 0;
+    g_user_tcp_socket_refs = 0;
+}
+
+static void user_socket_ref_add(void) {
+    if (g_user_tcp_socket_refs != UINT16_MAX) g_user_tcp_socket_refs++;
+}
+
+static void user_socket_ref_drop(void) {
+    if (g_user_tcp_socket_refs && --g_user_tcp_socket_refs == 0)
+        user_tcp_socket_reset();
+}
+
+static int64_t user_socket_create(uint64_t domain, uint64_t type,
+                                  uint64_t protocol) {
+    uint64_t base_type = type & 0x0fu;
+    const uint64_t type_flags = POS_SOCK_NONBLOCK | POS_SOCK_CLOEXEC;
+    if (domain != POS_AF_INET) return -POS_EAFNOSUPPORT;
+    if (base_type != POS_SOCK_STREAM) return -POS_EPROTONOSUPPORT;
+    if (protocol && protocol != POS_IPPROTO_TCP) return -POS_EPROTONOSUPPORT;
+    if (type & ~(0x0fu | type_flags)) return -POS_EINVAL;
+    if (g_user_tcp_socket_refs) return -POS_EBUSY;
+
+    int idx = user_fd_alloc();
+    if (idx < 0) return -POS_EMFILE;
+    user_fd_t *entry = &g_user_fds[idx];
+    *entry = (user_fd_t){
+        .used = 1,
+        .writable = 1,
+        .readable = 1,
+        .nonblock = (type & POS_SOCK_NONBLOCK) != 0,
+        .cloexec = (type & POS_SOCK_CLOEXEC) != 0,
+        .socket_id = 1
+    };
+    g_user_tcp_socket_refs = 1;
+    g_user_tcp_socket_connected = 0;
+    return USER_FD_FIRST + idx;
+}
+
+static int64_t user_socket_connect(uint64_t fd, uint64_t user_address,
+                                   uint64_t address_length) {
+    struct pos_sockaddr_in address;
+    int idx = user_socket_index(fd);
+    if (idx < 0) return -POS_ENOTSOCK;
+    if (address_length < sizeof(address)) return -POS_EINVAL;
+    if (!user_range_valid(user_address, sizeof(address))) return -POS_EFAULT;
+    if (vm_space_copy_from_user(g_current_user_space, user_address,
+                                &address, sizeof(address)) != 0)
+        return -POS_EFAULT;
+    if (address.sin_family != POS_AF_INET) return -POS_EAFNOSUPPORT;
+    if (!address.sin_port) return -POS_EINVAL;
+    if (g_user_tcp_socket_connected) return -POS_EISCONN;
+
+    net_abort_clear();
+    int result = tcp_connect(address.sin_addr, address.sin_port);
+    if (result == TCP_OK) {
+        g_user_tcp_socket_connected = 1;
+        return 0;
+    }
+    if (result == TCP_ERR_ARP) return -POS_EHOSTUNREACH;
+    if (result == TCP_ERR_TIMEOUT) return -POS_ETIMEDOUT;
+    if (result == TCP_ERR_RESET) return -POS_ECONNREFUSED;
+    if (result == TCP_ERR_STATE) return -POS_ENOTCONN;
+    return -POS_EIO;
+}
+
+static int64_t user_socket_send(uint64_t fd, uint64_t user_buffer,
+                                uint64_t length, uint64_t flags) {
+    int idx = user_socket_index(fd);
+    if (idx < 0) return -POS_ENOTSOCK;
+    if (!g_user_tcp_socket_connected || !tcp_connected()) return -POS_ENOTCONN;
+    if (flags & ~((uint64_t)POS_MSG_DONTWAIT)) return -POS_EINVAL;
+    if (length > USER_IO_MAX) return -POS_EMSGSIZE;
+    if (!length) return 0;
+    if (!user_range_valid(user_buffer, length)) return -POS_EFAULT;
+    if ((flags & POS_MSG_DONTWAIT) || g_user_fds[idx].nonblock)
+        return -POS_EAGAIN; /* tcp_send is stop-and-wait and currently blocking */
+    if (vm_space_copy_from_user(g_current_user_space, user_buffer,
+                                g_user_write_buffer, (size_t)length) != 0)
+        return -POS_EFAULT;
+    int sent = tcp_send(g_user_write_buffer, (size_t)length);
+    if (sent >= 0) return sent;
+    if (sent == TCP_ERR_TIMEOUT) return -POS_ETIMEDOUT;
+    if (sent == TCP_ERR_RESET) return -POS_ECONNRESET;
+    if (sent == TCP_ERR_STATE) return -POS_ENOTCONN;
+    return -POS_EIO;
+}
+
+static int64_t user_socket_recv(uint64_t fd, uint64_t user_buffer,
+                                uint64_t length, uint64_t flags) {
+    int idx = user_socket_index(fd);
+    if (idx < 0) return -POS_ENOTSOCK;
+    if (flags & ~((uint64_t)POS_MSG_DONTWAIT)) return -POS_EINVAL;
+    if (length > USER_IO_MAX) return -POS_EMSGSIZE;
+    if (!length) return 0;
+    if (!user_range_valid(user_buffer, length)) return -POS_EFAULT;
+    if (!g_user_tcp_socket_connected && !tcp_peer_closed()) return -POS_ENOTCONN;
+
+    int nonblock = ((flags & POS_MSG_DONTWAIT) != 0) || g_user_fds[idx].nonblock;
+    if (nonblock) tcp_poll();
+    int received = tcp_recv(g_user_write_buffer, (size_t)length,
+                            nonblock ? 0 : NET_POLL_LIMIT);
+    if (received > 0) {
+        if (vm_space_copy_to_user(g_current_user_space, user_buffer,
+                                  g_user_write_buffer, (size_t)received) != 0)
+            return -POS_EFAULT;
+        return received;
+    }
+    if (received == 0) return 0;
+    if (received == TCP_ERR_TIMEOUT) return nonblock ? -POS_EAGAIN : -POS_ETIMEDOUT;
+    if (received == TCP_ERR_RESET) return -POS_ECONNRESET;
+    if (received == TCP_ERR_STATE) return -POS_ENOTCONN;
+    return -POS_EIO;
+}
+
+static int64_t user_socket_shutdown(uint64_t fd, uint64_t how) {
+    if (user_socket_index(fd) < 0) return -POS_ENOTSOCK;
+    if (how != POS_SHUT_RDWR) return -POS_ENOTSUP;
+    if (g_user_tcp_socket_connected) tcp_close();
+    g_user_tcp_socket_connected = 0;
+    return 0;
+}
+
+static int64_t user_net_resolve(uint64_t user_host, uint64_t user_ipv4) {
+    char host[256];
+    uint8_t address[4];
+    int rc = user_copy_string(user_host, host, sizeof(host));
+    if (rc) return rc;
+    if (!user_range_valid(user_ipv4, sizeof(address))) return -POS_EFAULT;
+    int result = dns_resolve(host, address);
+    if (result != DNS_OK) {
+        if (result == DNS_ERR_TIMEOUT) return -POS_ETIMEDOUT;
+        if (result == DNS_ERR_NAME) return -POS_EINVAL;
+        if (result == DNS_ERR_NXDOMAIN) return -POS_ENOENT;
+        if (result == DNS_ERR_NOADDR) return -POS_ENODATA;
+        return -POS_EHOSTUNREACH;
+    }
+    return vm_space_copy_to_user(g_current_user_space, user_ipv4,
+                                 address, sizeof(address)) == 0 ? 0 : -POS_EFAULT;
 }
 
 static int64_t user_write(uint64_t fd, uint64_t user_buffer, uint64_t length) {
@@ -1808,6 +1935,8 @@ static int64_t user_read(x86_64_trap_frame_t *frame, uint64_t fd, uint64_t user_
         return -POS_EFAULT;
     if (length == 0) return 0;
     int pipe_rc=(fd>=USER_FD_FIRST)?user_pipe_for_fd(fd,NULL,NULL):0; if(pipe_rc!=0) return user_pipe_read(frame,fd,user_buffer,length,allow_block);
+    if (user_socket_index(fd) >= 0)
+        return user_socket_recv(fd, user_buffer, length, 0);
 
     uint8_t buffer[128];
     uint64_t done = 0;
@@ -2192,6 +2321,8 @@ static int64_t user_open(uint64_t user_path, uint64_t flags) {
 static int64_t user_write_file(x86_64_trap_frame_t *frame, uint64_t fd, uint64_t user_buffer, uint64_t length, int allow_block) {
     if (length > USER_IO_MAX) return -POS_EINVAL;
     int pipe_rc=user_pipe_for_fd(fd,NULL,NULL); if(pipe_rc!=0) return user_pipe_write(frame,fd,user_buffer,length,allow_block);
+    if (user_socket_index(fd) >= 0)
+        return user_socket_send(fd, user_buffer, length, 0);
     int idx = user_fd_index(fd);
     if (idx < 0) return -POS_EBADF;
     user_fd_t *d = &g_user_fds[idx];
@@ -2221,7 +2352,7 @@ struct user_iovec { uint64_t base; uint64_t len; };
 static int64_t user_pread(uint64_t fd,uint64_t ubuf,uint64_t len,uint64_t off) {
     if(len>USER_IO_MAX || (len && !user_range_valid(ubuf,len))) return -POS_EFAULT;
     int idx=user_fd_index(fd); if(idx<0) return -POS_EBADF;
-    user_fd_t *d=&g_user_fds[idx]; if(d->pipe_id || fd<=POS_STDERR_FILENO) return -POS_ESPIPE;
+    user_fd_t *d=&g_user_fds[idx]; if(d->pipe_id || d->socket_id || fd<=POS_STDERR_FILENO) return -POS_ESPIPE;
     if(d->is_dir) return -POS_EISDIR;
     if(!d->readable) return -POS_EBADF;
     uint8_t tmp[128]; uint64_t done=0;
@@ -2231,7 +2362,7 @@ static int64_t user_pread(uint64_t fd,uint64_t ubuf,uint64_t len,uint64_t off) {
 static int64_t user_pwrite(uint64_t fd,uint64_t ubuf,uint64_t len,uint64_t off) {
     if(len>USER_IO_MAX || (len && !user_range_valid(ubuf,len))) return -POS_EFAULT;
     int idx=user_fd_index(fd); if(idx<0)return -POS_EBADF;
-    user_fd_t *d=&g_user_fds[idx]; if(d->pipe_id || fd<=POS_STDERR_FILENO)return -POS_ESPIPE;
+    user_fd_t *d=&g_user_fds[idx]; if(d->pipe_id || d->socket_id || fd<=POS_STDERR_FILENO)return -POS_ESPIPE;
     if(d->is_dir)return -POS_EISDIR;
     if(!d->writable)return -POS_EBADF;
     if(off>RAMFS_MAX_BIG_SIZE || len>RAMFS_MAX_BIG_SIZE-off)return -POS_EFBIG;
@@ -2275,6 +2406,9 @@ static int64_t user_ioctl(uint64_t fd,uint64_t request,uint64_t arg) {
             available=(int)g_user_stdin_count;
         } else if(fd==POS_STDOUT_FILENO || fd==POS_STDERR_FILENO) {
             available=0;
+        } else if(g_user_fds[idx].socket_id) {
+            tcp_poll();
+            available = (int)tcp_pending();
         } else if(g_user_fds[idx].pipe_id) {
             user_pipe_t *pp=&g_user_pipes[g_user_fds[idx].pipe_id-1u];
             available=(int)pp->count;
@@ -2318,6 +2452,7 @@ static int64_t user_ftruncate(uint64_t fd, int64_t length) {
     int idx = user_fd_index(fd);
     if (idx < 0) return -POS_EBADF;
     user_fd_t *d = &g_user_fds[idx];
+    if (d->socket_id || d->pipe_id) return -POS_ESPIPE;
     if (d->is_dir) return -POS_EISDIR;
     if (!d->writable) return -POS_EBADF;
     int rc = ramfs_truncate(d->path, (size_t)length);
@@ -2404,9 +2539,13 @@ static int64_t user_close(uint64_t fd) {
     }
     int index = user_fd_index(fd);
     if (index < 0) return -POS_EBADF;
-    if(g_user_fds[index].pipe_id){unsigned pi=g_user_fds[index].pipe_id-1u;if(pi<USER_PIPE_MAX&&g_user_pipes[pi].used){if(g_user_fds[index].pipe_end){if(g_user_pipes[pi].writers)g_user_pipes[pi].writers--;}else{if(g_user_pipes[pi].readers)g_user_pipes[pi].readers--;}user_pipe_wake_waiters((unsigned)g_user_fds[index].pipe_id);if(!g_user_pipes[pi].readers&&!g_user_pipes[pi].writers)g_user_pipes[pi].used=0;}}
+    int was_socket = g_user_fds[index].socket_id != 0;
+    if(was_socket) {
+        user_socket_ref_drop();
+        g_user_fds[index].socket_id = 0;
+    } else if(g_user_fds[index].pipe_id){unsigned pi=g_user_fds[index].pipe_id-1u;if(pi<USER_PIPE_MAX&&g_user_pipes[pi].used){if(g_user_fds[index].pipe_end){if(g_user_pipes[pi].writers)g_user_pipes[pi].writers--;}else{if(g_user_pipes[pi].readers)g_user_pipes[pi].readers--;}user_pipe_wake_waiters((unsigned)g_user_fds[index].pipe_id);if(!g_user_pipes[pi].readers&&!g_user_pipes[pi].writers)g_user_pipes[pi].used=0;}}
     g_user_fds[index].used = 0;
-    if(!g_user_fds[index].pipe_id){
+    if(!g_user_fds[index].pipe_id && !was_socket){
         user_lock_release_path(g_user_fds[index].path);
         unsigned od=g_user_fds[index].description;
         if(od<USER_FD_COUNT&&g_user_open_desc[od].refs){if(--g_user_open_desc[od].refs==0)g_user_open_desc[od].used=0;}
@@ -2420,6 +2559,7 @@ static int64_t user_lseek(uint64_t fd, int64_t offset, uint64_t whence) {
     int index = user_fd_index(fd);
     if (index < 0) return -POS_EBADF;
     user_fd_t *entry = &g_user_fds[index];
+    if (entry->socket_id || entry->pipe_id) return -POS_ESPIPE;
     if (entry->is_dir) return -POS_EISDIR;
     const ramfs_file_t *file = ramfs_lookup(entry->path);
     if (!file) return -POS_EIO;
@@ -2560,13 +2700,13 @@ static int64_t user_dup(uint64_t oldfd, uint64_t requested_newfd, int exact) {
         if (requested_newfd < USER_FD_FIRST || requested_newfd >= USER_FD_FIRST + USER_FD_COUNT) return -POS_EBADF;
         target = (int)(requested_newfd - USER_FD_FIRST);
         if (target == old) return (int64_t)requested_newfd;
-        if (g_user_fds[target].used) { if(g_user_fds[target].pipe_id){unsigned pi=g_user_fds[target].pipe_id-1u;user_pipe_t *p=&g_user_pipes[pi];if(g_user_fds[target].pipe_end){if(p->writers)p->writers--;}else if(p->readers)p->readers--;if(!p->readers&&!p->writers)p->used=0;}else{user_lock_release_path(g_user_fds[target].path);unsigned od=g_user_fds[target].description;if(g_user_open_desc[od].refs&&--g_user_open_desc[od].refs==0)g_user_open_desc[od].used=0;}g_user_fds[target].used=0; }
+        if (g_user_fds[target].used) { if(g_user_fds[target].pipe_id){unsigned pi=g_user_fds[target].pipe_id-1u;user_pipe_t *p=&g_user_pipes[pi];if(g_user_fds[target].pipe_end){if(p->writers)p->writers--;}else if(p->readers)p->readers--;if(!p->readers&&!p->writers)p->used=0;}else if(g_user_fds[target].socket_id){user_socket_ref_drop();}else{user_lock_release_path(g_user_fds[target].path);unsigned od=g_user_fds[target].description;if(g_user_open_desc[od].refs&&--g_user_open_desc[od].refs==0)g_user_open_desc[od].used=0;}g_user_fds[target].used=0; }
     } else target = user_fd_alloc();
     if (target < 0) return -POS_EMFILE;
     g_user_fds[target] = g_user_fds[old];
     g_user_fds[target].used = 1;
     g_user_fds[target].cloexec = 0;
-    if(g_user_fds[target].pipe_id){user_pipe_t *p=&g_user_pipes[g_user_fds[target].pipe_id-1u];if(g_user_fds[target].pipe_end)p->writers++;else p->readers++;}else g_user_open_desc[g_user_fds[target].description].refs++;
+    if(g_user_fds[target].pipe_id){user_pipe_t *p=&g_user_pipes[g_user_fds[target].pipe_id-1u];if(g_user_fds[target].pipe_end)p->writers++;else p->readers++;}else if(g_user_fds[target].socket_id){user_socket_ref_add();}else g_user_open_desc[g_user_fds[target].description].refs++;
     return USER_FD_FIRST + target;
 }
 
@@ -2672,7 +2812,11 @@ static int64_t user_fcntl_lock(int idx,uint64_t command,uint64_t user_arg) {
 
 static void user_set_status_flags(unsigned idx,int nonblock,int append) {
     user_fd_t *d=&g_user_fds[idx];
-    if(d->pipe_id) {
+    if(d->socket_id) {
+        for(unsigned i=0;i<USER_FD_COUNT;i++)
+            if(g_user_fds[i].used && g_user_fds[i].socket_id)
+                g_user_fds[i].nonblock=(uint8_t)nonblock;
+    } else if(d->pipe_id) {
         uint8_t pipe_id=d->pipe_id,pipe_end=d->pipe_end;
         for(unsigned i=0;i<USER_FD_COUNT;i++)
             if(g_user_fds[i].used && g_user_fds[i].pipe_id==pipe_id &&
@@ -2724,6 +2868,7 @@ static int64_t user_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
             g_user_fds[target]=g_user_fds[idx];g_user_fds[target].used=1;
             g_user_fds[target].cloexec=(cmd==POS_F_DUPFD_CLOEXEC);
             if(g_user_fds[target].pipe_id){user_pipe_t *p=&g_user_pipes[g_user_fds[target].pipe_id-1u];if(g_user_fds[target].pipe_end)p->writers++;else p->readers++;}
+            else if(g_user_fds[target].socket_id){user_socket_ref_add();}
             else g_user_open_desc[g_user_fds[target].description].refs++;
             return USER_FD_FIRST+target;
         }
@@ -2796,7 +2941,8 @@ static int64_t user_mmap(uint64_t hint, uint64_t length, uint64_t prot,
         if (kind == USER_MAP_SHARED) return -POS_ENOTSUP; /* shared file writeback is a later VM backend */
         if (fd < USER_FD_FIRST || fd >= USER_FD_FIRST + USER_FD_COUNT ||
             !g_user_fds[fd-USER_FD_FIRST].used || !g_user_fds[fd-USER_FD_FIRST].readable ||
-            g_user_fds[fd-USER_FD_FIRST].pipe_id || g_user_fds[fd-USER_FD_FIRST].is_dir)
+            g_user_fds[fd-USER_FD_FIRST].pipe_id || g_user_fds[fd-USER_FD_FIRST].socket_id ||
+            g_user_fds[fd-USER_FD_FIRST].is_dir)
             return -POS_EBADF;
     } else if (fd != UINT64_MAX && fd != (uint64_t)-1) return -POS_EINVAL;
 
@@ -3188,6 +3334,16 @@ static int64_t user_poll_scan(uint64_t address, uint64_t nfds) {
         } else {
             int idx=user_fd_index((uint64_t)fd);
             if(idx<0) fds[i].revents=POS_POLLNVAL;
+            else if(g_user_fds[idx].socket_id) {
+                tcp_poll();
+                if ((fds[i].events & POS_POLLIN) &&
+                    (tcp_pending() || tcp_peer_closed() || !tcp_connected()))
+                    fds[i].revents |= POS_POLLIN;
+                if ((fds[i].events & POS_POLLOUT) && tcp_connected())
+                    fds[i].revents |= POS_POLLOUT;
+                if (!tcp_connected() && tcp_peer_closed())
+                    fds[i].revents |= POS_POLLHUP;
+            }
             else if(g_user_fds[idx].pipe_id) {
                 user_fd_t *pe=&g_user_fds[idx];
                 user_pipe_t *pp=&g_user_pipes[pe->pipe_id-1u];
@@ -3295,6 +3451,8 @@ static int64_t user_wait4(x86_64_trap_frame_t *frame, int32_t wanted,
 static void user_waiters_refresh(void) {
     if(!g_user_active || !g_current_user_space) return;
     user_console_input_fill();
+    /* TCP is polled from the timer while Ring-3 threads are waiting in poll(). */
+    if (g_user_tcp_socket_connected) tcp_poll();
     uint64_t now=hal_time_ms();
     uint32_t active_pid = g_user_threads[g_current_thread].pid;
     for(unsigned i=0;i<USER_THREAD_MAX;i++) {
@@ -3509,6 +3667,28 @@ int x86_64_syscall_dispatch(x86_64_trap_frame_t *frame) {
         case POS_SYS_RENAMEAT:
             frame->rax = (uint64_t)user_renameat((int)frame->rdi, frame->rsi,
                                                  (int)frame->rdx, frame->r10);
+            return 0;
+        case POS_SYS_SOCKET:
+            frame->rax = (uint64_t)user_socket_create(frame->rdi, frame->rsi,
+                                                       frame->rdx);
+            return 0;
+        case POS_SYS_CONNECT:
+            frame->rax = (uint64_t)user_socket_connect(frame->rdi, frame->rsi,
+                                                        frame->rdx);
+            return 0;
+        case POS_SYS_SEND:
+            frame->rax = (uint64_t)user_socket_send(frame->rdi, frame->rsi,
+                                                    frame->rdx, frame->r10);
+            return 0;
+        case POS_SYS_RECV:
+            frame->rax = (uint64_t)user_socket_recv(frame->rdi, frame->rsi,
+                                                    frame->rdx, frame->r10);
+            return 0;
+        case POS_SYS_SHUTDOWN:
+            frame->rax = (uint64_t)user_socket_shutdown(frame->rdi, frame->rsi);
+            return 0;
+        case POS_SYS_NET_RESOLVE:
+            frame->rax = (uint64_t)user_net_resolve(frame->rdi, frame->rsi);
             return 0;
         case POS_SYS_EXECVE: frame->rax = (uint64_t)user_execve(frame); return 0;
         case POS_SYS_RT_SIGACTION:

@@ -44,9 +44,7 @@ void hal_gfx_draw_rect(int x, int y, int w, int h, uint8_t color) {
 }
 
 void hal_gfx_blit(int x, int y, int w, int h, const uint8_t *data) {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
-            gfxfb_put_pixel(x + i, y + j, data[j * w + i]);
+    gfxfb_blit_pal8(x, y, w, h, data);
 }
 
 /* ---------------- Цвет ---------------- */

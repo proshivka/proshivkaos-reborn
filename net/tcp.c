@@ -248,3 +248,19 @@ void tcp_close(void) {
     }
     state = ST_CLOSED;
 }
+
+void tcp_poll(void) {
+    if (state != ST_CLOSED) poll_once();
+}
+
+int tcp_connected(void) {
+    return state == ST_ESTAB;
+}
+
+size_t tcp_pending(void) {
+    return rb_count;
+}
+
+int tcp_peer_closed(void) {
+    return fin_rcvd || state == ST_CLOSED;
+}

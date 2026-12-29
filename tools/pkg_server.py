@@ -24,6 +24,10 @@ PPKG_MAGIC = b"PPKG"
 PPKG_VERSION = 1
 PPKG_TYPE_C = 1
 PPKG_TYPE_PBIN = 2
+PPKG_TYPE_ELF = 3
+PPKG_HEADER_SIZE = 122
+PPKG_MAX_SIZE = 64 * 1024 * 1024
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,31}$")
 
 
 def parse_c_meta(path: Path, src_text: str):
@@ -46,6 +50,15 @@ def parse_c_meta(path: Path, src_text: str):
 
 
 def pack_ppkg(name: str, version: str, desc: str, ptype: int, payload: bytes) -> bytes:
+    if not PACKAGE_NAME_RE.fullmatch(name) or name in (".", ".."):
+        raise ValueError(f"invalid package name: {name!r}")
+    if ptype not in (PPKG_TYPE_C, PPKG_TYPE_PBIN, PPKG_TYPE_ELF):
+        raise ValueError(f"unsupported package type: {ptype}")
+    if not payload:
+        raise ValueError("package payload must not be empty")
+    if PPKG_HEADER_SIZE + len(payload) > PPKG_MAX_SIZE:
+        raise ValueError(f"package exceeds {PPKG_MAX_SIZE} bytes")
+
     def fixed(s: str, n: int) -> bytes:
         b = s.encode("utf-8")[: n - 1]
         return b + b"\x00" * (n - len(b))
@@ -58,8 +71,24 @@ def pack_ppkg(name: str, version: str, desc: str, ptype: int, payload: bytes) ->
         + fixed(desc, 64)
         + struct.pack("<I", len(payload))
     )
-    assert len(hdr) == 122
+    assert len(hdr) == PPKG_HEADER_SIZE
     return hdr + payload
+
+
+def validate_ppkg(raw: bytes):
+    if len(raw) < PPKG_HEADER_SIZE or len(raw) > PPKG_MAX_SIZE:
+        raise ValueError("invalid .ppkg size")
+    if raw[:4] != PPKG_MAGIC or raw[4] != PPKG_VERSION:
+        raise ValueError("invalid .ppkg magic/version")
+    if raw[5] not in (PPKG_TYPE_C, PPKG_TYPE_PBIN, PPKG_TYPE_ELF):
+        raise ValueError("unknown .ppkg type")
+    name = raw[6:38].split(b"\x00", 1)[0].decode("utf-8", "strict")
+    if not PACKAGE_NAME_RE.fullmatch(name) or name in (".", ".."):
+        raise ValueError("invalid .ppkg package name")
+    payload_len = struct.unpack_from("<I", raw, 118)[0]
+    if payload_len == 0 or payload_len != len(raw) - PPKG_HEADER_SIZE:
+        raise ValueError(".ppkg payload length does not match file size")
+    return name
 
 
 def load_repo(repo_dir: Path):
@@ -70,15 +99,22 @@ def load_repo(repo_dir: Path):
     for p in sorted(repo_dir.iterdir()):
         if p.suffix == ".ppkg" and p.is_file():
             raw = p.read_bytes()
-            if len(raw) >= 122 and raw[:4] == PPKG_MAGIC:
-                name = raw[6:38].split(b"\x00", 1)[0].decode("utf-8", "replace")
-                ver = raw[38:54].split(b"\x00", 1)[0].decode("utf-8", "replace")
-                desc = raw[54:118].split(b"\x00", 1)[0].decode("utf-8", "replace")
-                pkgs[name] = (ver, desc, raw)
+            try:
+                name = validate_ppkg(raw)
+            except (ValueError, UnicodeDecodeError) as exc:
+                print(f"pkg_server: skipping {p}: {exc}", file=sys.stderr)
+                continue
+            ver = raw[38:54].split(b"\x00", 1)[0].decode("utf-8", "replace")
+            desc = raw[54:118].split(b"\x00", 1)[0].decode("utf-8", "replace")
+            pkgs[name] = (ver, desc, raw)
         elif p.suffix == ".c" and p.is_file():
             src = p.read_text(encoding="utf-8")
             name, ver, desc = parse_c_meta(p, src)
-            raw = pack_ppkg(name, ver, desc, PPKG_TYPE_C, src.encode("utf-8"))
+            try:
+                raw = pack_ppkg(name, ver, desc, PPKG_TYPE_C, src.encode("utf-8"))
+            except ValueError as exc:
+                print(f"pkg_server: skipping {p}: {exc}", file=sys.stderr)
+                continue
             pkgs[name] = (ver, desc, raw)
     return pkgs
 
@@ -131,7 +167,7 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--dir", default="repo")
-    ap.add_argument("--pack", help="Pack a .c or .pbin file into .ppkg and exit")
+    ap.add_argument("--pack", help="Pack a .c, .pbin or .elf file into .ppkg and exit")
     ap.add_argument("-o", "--output", help="Output .ppkg path for --pack")
     ap.add_argument("--name", help="Package name override for --pack")
     ap.add_argument("--version", default="1.0.0")
@@ -144,17 +180,28 @@ def main():
         if src.suffix == ".c":
             name, ver, desc = parse_c_meta(src, raw.decode("utf-8"))
             ptype = PPKG_TYPE_C
-        else:
+        elif src.suffix == ".elf":
             name = args.name or src.stem
             ver = args.version
-            desc = args.desc or f"{name} binary"
+            desc = args.desc or f"{name} x86_64 ELF application"
+            ptype = PPKG_TYPE_ELF
+        elif src.suffix == ".pbin":
+            name = args.name or src.stem
+            ver = args.version
+            desc = args.desc or f"{name} bytecode application"
             ptype = PPKG_TYPE_PBIN
+        else:
+            ap.error("--pack accepts only .c, .pbin or .elf files")
         if args.name:
             name = args.name
         if args.desc:
             desc = args.desc
         out = Path(args.output or f"{name}.ppkg")
-        out.write_bytes(pack_ppkg(name, ver, desc, ptype, raw))
+        try:
+            packed = pack_ppkg(name, ver, desc, ptype, raw)
+        except ValueError as exc:
+            ap.error(str(exc))
+        out.write_bytes(packed)
         print(f"packed {out} ({out.stat().st_size} bytes)")
         return
 

@@ -7,6 +7,7 @@
 
 void     pit_calibrate(void);      /* arch/x86/pit.c */
 uint64_t pit_uptime_ms(void);
+void     pit_delay_us(uint32_t us);
 void     rtc_read(int *year, int *month, int *day, int *hour, int *min, int *sec);
 
 void hal_time_init(void) {
@@ -27,6 +28,10 @@ void hal_time_set_wall(uint32_t unix_utc, int tz_minutes) { (void)unix_utc; (voi
 
 void hal_time_rtc(int *year, int *month, int *day, int *hour, int *min, int *sec) {
     rtc_read(year, month, day, hour, min, sec);
+}
+
+void hal_time_delay_us(uint32_t us) {
+    pit_delay_us(us);
 }
 
 void hal_time_delay_ms(uint32_t ms) {

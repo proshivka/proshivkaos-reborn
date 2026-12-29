@@ -109,6 +109,23 @@ static int rt_fs_rename(const char *old_path, const char *new_path) {
     return ramfs_rename(old_path, new_path);
 }
 
+static int rt_fs_stream_begin(const char *path) {
+    if (!path) return -1;
+    return ramfs_stream_begin(path);
+}
+
+static int rt_fs_stream_write(const void *data, size_t len) {
+    return ramfs_stream_write(data, len);
+}
+
+static int rt_fs_stream_end(void) {
+    return ramfs_stream_end();
+}
+
+static void rt_fs_stream_abort(void) {
+    ramfs_stream_abort();
+}
+
 /* ---------------- Время ---------------- */
 
 static uint64_t rt_uptime_s(void) {
@@ -176,7 +193,11 @@ static pos_api_t g_api = {
     .input_poll    = 0,
     .fs_rm         = rt_fs_rm,
     .fs_rename     = rt_fs_rename,
-    .uptime_s      = rt_uptime_s
+    .uptime_s      = rt_uptime_s,
+    .fs_stream_begin = rt_fs_stream_begin,
+    .fs_stream_write = rt_fs_stream_write,
+    .fs_stream_end   = rt_fs_stream_end,
+    .fs_stream_abort = rt_fs_stream_abort
 };
 
 const pos_api_t *pos_api_get(void) {

@@ -25,7 +25,7 @@ __attribute__((weak)) void arch_dcache_clean(const void *addr, size_t len) {
     (void)addr; (void)len;
 }
 
-static uint32_t g_last_present_us = 0, g_last_present_px = 0;
+static uint32_t g_last_present_us = 0, g_last_present_px = 0, g_last_written_px = 0;
 
 void gfxfb_last_present(uint32_t *us, uint32_t *pixels) {
     *us = g_last_present_us;
@@ -39,6 +39,13 @@ void gfxfb_last_present(uint32_t *us, uint32_t *pixels) {
 #define PARALLEL_MIN_PIXELS 300000L
 
 static volatile uint8_t *g_fb = 0;
+
+#ifndef PROSHIVKA_GFX_NO_DIFF_PRESENT
+static uint32_t g_shown[GFXFB_MAX_PIXELS];
+static int g_shown_valid = 0;          /* 0 после gfxfb_bind: первый кадр пишется целиком */
+#endif
+static uint32_t g_written_px = 0;
+
 static int g_width  = 0;
 static int g_height = 0;
 static int g_pitch  = 0;
@@ -47,7 +54,14 @@ static int g_format = GFXFB_FMT_PAL8;
 static uint32_t g_back[GFXFB_MAX_PIXELS];
 
 /* Прямоугольник отсечения. Нулевая ширина означает "отсечения нет". */
+/* Действующее отсечение = пересечение двух: «прикладного» (его ставят и снимают
+ * сами приложения: gfxfb_set_clip/reset_clip) и «базового» (его ставит WM на
+ * время перерисовки повреждённой области и приложения его не трогают).
+ * g_clip_on == 1 и нулевая ширина/высота означают «отсечено всё». */
+static int g_clip_on = 0;
 static int g_clip_x = 0, g_clip_y = 0, g_clip_w = 0, g_clip_h = 0;
+static int g_app_on = 0,  g_app_x = 0,  g_app_y = 0,  g_app_w = 0,  g_app_h = 0;
+static int g_base_on = 0, g_base_x = 0, g_base_y = 0, g_base_w = 0, g_base_h = 0;
 
 /* ЧТО ИЗМЕНИЛОСЬ С ПРОШЛОГО КАДРА.
  *
@@ -156,14 +170,47 @@ static void dirty_rect(int x, int y, int w, int h) {
 void gfxfb_mark_all_dirty(void) { dirty_all(); }
 void gfxfb_set_uncached(int on) { g_fb_uncached = on ? 1 : 0; }
 
+static void clip_recompute(void) {
+    if (!g_app_on && !g_base_on) { g_clip_on = 0; g_clip_w = g_clip_h = 0; return; }
+    int x0 = -0x40000000, y0 = -0x40000000, x1 = 0x40000000, y1 = 0x40000000;
+    if (g_app_on) {
+        if (g_app_x > x0) x0 = g_app_x;
+        if (g_app_y > y0) y0 = g_app_y;
+        if (g_app_x + g_app_w < x1) x1 = g_app_x + g_app_w;
+        if (g_app_y + g_app_h < y1) y1 = g_app_y + g_app_h;
+    }
+    if (g_base_on) {
+        if (g_base_x > x0) x0 = g_base_x;
+        if (g_base_y > y0) y0 = g_base_y;
+        if (g_base_x + g_base_w < x1) x1 = g_base_x + g_base_w;
+        if (g_base_y + g_base_h < y1) y1 = g_base_y + g_base_h;
+    }
+    g_clip_on = 1;
+    g_clip_x = x0; g_clip_y = y0;
+    g_clip_w = (x1 > x0) ? x1 - x0 : 0;
+    g_clip_h = (y1 > y0) ? y1 - y0 : 0;
+}
+
 void gfxfb_set_clip(int x, int y, int w, int h) {
-    g_clip_x = x; g_clip_y = y;
-    g_clip_w = w; g_clip_h = h;
+    g_app_x = x; g_app_y = y; g_app_w = w; g_app_h = h;
+    g_app_on = (w > 0);               /* как раньше: нулевая ширина — отсечения нет */
+    clip_recompute();
 }
 
 void gfxfb_reset_clip(void) {
-    g_clip_w = 0;
-    g_clip_h = 0;
+    g_app_on = 0;
+    clip_recompute();
+}
+
+void gfxfb_set_base_clip(int x, int y, int w, int h) {
+    g_base_x = x; g_base_y = y; g_base_w = w; g_base_h = h;
+    g_base_on = 1;
+    clip_recompute();
+}
+
+void gfxfb_reset_base_clip(void) {
+    g_base_on = 0;
+    clip_recompute();
 }
 
 void gfxfb_bind(volatile void *fb, int width, int height, int pitch_bytes, int fmt) {
@@ -172,6 +219,9 @@ void gfxfb_bind(volatile void *fb, int width, int height, int pitch_bytes, int f
     g_height = height;
     g_pitch  = pitch_bytes;
     g_format = fmt;
+#ifndef PROSHIVKA_GFX_NO_DIFF_PRESENT
+    g_shown_valid = 0;    /* что в видеопамяти — неизвестно: первый кадр пишем целиком */
+#endif
     dirty_all();          /* новый экран отдаём целиком */
 }
 
@@ -184,7 +234,7 @@ uint32_t *gfxfb_backbuffer32(void) { return g_back; }
 
 /* Обрезать прямоугольник по экрану и по отсечению. 0 — ничего не осталось. */
 static int clip_rect(int *x0, int *y0, int *x1, int *y1) {
-    if (g_clip_w > 0) {
+    if (g_clip_on) {
         if (*x0 < g_clip_x) *x0 = g_clip_x;
         if (*y0 < g_clip_y) *y0 = g_clip_y;
         if (*x1 > g_clip_x + g_clip_w) *x1 = g_clip_x + g_clip_w;
@@ -199,7 +249,7 @@ static int clip_rect(int *x0, int *y0, int *x1, int *y1) {
 
 static inline int point_visible(int x, int y) {
     if (x < 0 || y < 0 || x >= g_width || y >= g_height) return 0;
-    if (g_clip_w > 0 &&
+    if (g_clip_on &&
         (x < g_clip_x || y < g_clip_y ||
          x >= g_clip_x + g_clip_w || y >= g_clip_y + g_clip_h))
         return 0;
@@ -282,9 +332,9 @@ void gfxfb_blend_cov_row(int x, int y, const uint16_t *cov, int n, int dir,
                          uint32_t rgb, uint32_t alpha255, uint32_t cov_full) {
     if (n <= 0 || alpha255 == 0) return;
     if (y < 0 || y >= g_height) return;
-    if (g_clip_w > 0 && (y < g_clip_y || y >= g_clip_y + g_clip_h)) return;
+    if (g_clip_on && (y < g_clip_y || y >= g_clip_y + g_clip_h)) return;
     int lo = 0, hi = g_width;
-    if (g_clip_w > 0) {
+    if (g_clip_on) {
         if (g_clip_x > lo) lo = g_clip_x;
         if (g_clip_x + g_clip_w < hi) hi = g_clip_x + g_clip_w;
     }
@@ -353,6 +403,18 @@ void gfxfb_blit_alpha8(int x, int y, int w, int h, const uint8_t *mask, int stri
             if (a == 0) continue;
             p[i] = (a == 255) ? rgb : blend(p[i], rgb, alpha256(a));
         }
+    }
+    dirty_rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+void gfxfb_blit_pal8(int x, int y, int w, int h, const uint8_t *src) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (!clip_rect(&x0, &y0, &x1, &y1)) return;
+    for (int j = y0; j < y1; j++) {
+        const uint8_t *s = &src[(long)(j - y) * w + (x0 - x)];
+        uint32_t *p = &g_back[(long)j * g_width + x0];
+        for (int i = 0; i < x1 - x0; i++) p[i] = g_palette_xrgb[s[i]];
     }
     dirty_rect(x0, y0, x1 - x0, y1 - y0);
 }
@@ -446,15 +508,38 @@ static void present_band(void *arg, int part, int parts) {
     present_rows_rgb24(j->x0, j->x1, a, b);
 }
 
+/* Что сейчас в видеопамяти. Запись в неё (особенно в некэшируемую) во много раз
+ * медленнее обычной памяти, а перерисованное место часто совпадает с тем, что
+ * уже на экране (например, область под окном, которое чуть сдвинули). Поэтому
+ * строка сравнивается с этой копией и пишется только от первого до последнего
+ * изменившегося пикселя. Результат на экране тот же — выигрыш в числе записей.
+ * Отключается сборкой с -DPROSHIVKA_GFX_NO_DIFF_PRESENT (экономит GFXFB_MAX_PIXELS*4 байт). */
+
+uint32_t gfxfb_last_written(void) { return g_last_written_px; }
+
 static void present_band_xrgb(void *arg, int part, int parts) {
     const band_job_t *j = (const band_job_t *)arg;
     int a, b;
     band_bounds(j, part, parts, &a, &b);
+    uint32_t written = 0;
     for (int y = a; y < b; y++) {
         volatile uint32_t *dst = (volatile uint32_t *)(g_fb + (long)y * g_pitch) + j->x0;
         const uint32_t *src = &g_back[(long)y * g_width + j->x0];
-        for (int x = 0; x < j->x1 - j->x0; x++) dst[x] = src[x];
+        int lo = 0, hi = j->x1 - j->x0;
+#ifndef PROSHIVKA_GFX_NO_DIFF_PRESENT
+        uint32_t *sh = &g_shown[(long)y * g_width + j->x0];
+        if (g_shown_valid) {
+            while (lo < hi && src[lo] == sh[lo]) lo++;
+            if (lo == hi) continue;                 /* строка на экране уже такая */
+            while (src[hi - 1] == sh[hi - 1]) hi--;
+        }
+        for (int x = lo; x < hi; x++) { dst[x] = src[x]; sh[x] = src[x]; }
+#else
+        for (int x = lo; x < hi; x++) dst[x] = src[x];
+#endif
+        written += (uint32_t)(hi - lo);
     }
+    __atomic_fetch_add(&g_written_px, written, __ATOMIC_RELAXED);
 }
 
 static void present_rect(int x0, int y0, int x1, int y1) {
@@ -509,6 +594,7 @@ void gfxfb_present(void) {
 
     uint64_t t0 = hal_time_us();
     uint32_t px = 0;
+    g_written_px = 0;
 
     for (int i = 0; i < g_ndirty; i++) {
         present_rect(g_dirty[i].x0, g_dirty[i].y0, g_dirty[i].x1, g_dirty[i].y1);
@@ -516,6 +602,10 @@ void gfxfb_present(void) {
     }
 
     dirty_none();
+#ifndef PROSHIVKA_GFX_NO_DIFF_PRESENT
+    if (g_format == GFXFB_FMT_XRGB32) g_shown_valid = 1;   /* первый кадр после bind был полным */
+#endif
     g_last_present_us = (uint32_t)(hal_time_us() - t0);
     g_last_present_px = px;
+    g_last_written_px = g_written_px;
 }

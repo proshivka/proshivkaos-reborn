@@ -75,6 +75,22 @@ static const char ru_shifted_symbols[128] = {
     [0x0C] = '_', [0x0D] = '+', [0x2B] = '/', [0x35] = ',',
 };
 
+/* Русское значение клавиши по скан-коду (0 — у клавиши нет русского значения). */
+static int ru_char(uint8_t code, int shifted) {
+    uint16_t ru = scancode_to_ru[code];
+    if (ru) {
+        if (shifted) {
+            if (ru >= 0x0430 && ru <= 0x044F) ru -= 0x20;
+            else if (ru == 0x0451) ru = 0x0401;
+            else if (ru == '.') ru = ',';
+        }
+        return (int)ru;
+    }
+    if (shifted && ru_shifted_symbols[code])
+        return (int)(unsigned char)ru_shifted_symbols[code];
+    return 0;
+}
+
 int keyboard_poll(void) {
     uint8_t status = inb(KBD_STATUS_PORT);
 
@@ -112,7 +128,10 @@ int keyboard_poll(void) {
             case 0x53: return HAL_KEY_DEL;
             case 0x49: return HAL_KEY_PAGE_UP;
             case 0x51: return HAL_KEY_PAGE_DOWN;
-            case 0x1D: ctrl_down = 1; return -1;   /* правый Ctrl нажат */
+            case 0x1D:                              /* правый Ctrl нажат */
+                if (!ctrl_down && shift_down && !alt_down) ru_layout = !ru_layout;   /* Ctrl+Shift */
+                ctrl_down = 1;
+                return -1;
             case 0x38:
                 if (!alt_down && shift_down) ru_layout = !ru_layout;
                 alt_down = 1;
@@ -122,14 +141,18 @@ int keyboard_poll(void) {
     }
 
     /* модификаторы обрабатываются на обеих сторонах нажатие/отпускание */
-    if (code == 0x1D) { ctrl_down = !release; return -1; }                 /* левый Ctrl */
+    if (code == 0x1D) {                                                    /* левый Ctrl */
+        if (!release && !ctrl_down && shift_down && !alt_down) ru_layout = !ru_layout;   /* Ctrl+Shift */
+        ctrl_down = !release;
+        return -1;
+    }
     if (code == 0x38) {
         if (!release && !alt_down && shift_down) ru_layout = !ru_layout;
         alt_down = !release;
         return -1;                                                         /* левый Alt  */
     }
     if (code == 0x2A || code == 0x36) {
-        if (!release && !shift_down && alt_down) ru_layout = !ru_layout;
+        if (!release && !shift_down && (alt_down || ctrl_down)) ru_layout = !ru_layout;   /* Alt+Shift, Ctrl+Shift */
         shift_down = !release;
         return -1;                                                         /* Shift ЛП   */
     }
@@ -140,18 +163,11 @@ int keyboard_poll(void) {
     if (code >= sizeof(scancode_to_ascii))
         return -1;
 
-    if (ru_layout && !ctrl_down) {
-        uint16_t ru = scancode_to_ru[code];
-        if (ru) {
-            if (shift_down) {
-                if (ru >= 0x0430 && ru <= 0x044F) ru -= 0x20;
-                else if (ru == 0x0451) ru = 0x0401;
-                else if (ru == '.') ru = ',';
-            }
-            return (int)ru;
-        }
-        if (shift_down && ru_shifted_symbols[code])
-            return (int)(unsigned char)ru_shifted_symbols[code];
+    /* Под Alt раскладка всегда латинская: горячие клавиши WM (gui/wm_conf.c)
+     * не должны зависеть от RU/EN. */
+    if (ru_layout && !ctrl_down && !alt_down) {
+        int r = ru_char(code, shift_down);
+        if (r) return r;
     }
 
     char c = scancode_to_ascii[code];
@@ -173,6 +189,36 @@ int keyboard_poll(void) {
 
 int keyboard_get_layout(void) {
     return ru_layout;
+}
+
+/* Переключение извне: USB-клавиатура (arch/x86_64/usb_hid.c) ловит Alt+Shift сама. */
+void keyboard_toggle_layout(void) {
+    ru_layout = !ru_layout;
+}
+
+/* Символ, набранный на USB-клавиатуре (США, ASCII), -> символ текущей раскладки.
+ * В русской раскладке ищется клавиша основного блока с этим символом и берётся её
+ * русское значение (то же, что для PS/2); управляющие и не-ASCII коды не трогаются. */
+int keyboard_translate_layout(int c) {
+    if (!ru_layout || c < 32 || c > 126) return c;
+    for (int code = 2; code < 0x36; code++) {
+        char base = scancode_to_ascii[code];
+        int shifted;
+        if (!base) continue;
+        if (c == base) shifted = 0;
+        else if (base >= 'a' && base <= 'z' && c == base - 32) shifted = 1;
+        else if (shifted_symbols[code] && c == (unsigned char)shifted_symbols[code]) shifted = 1;
+        else continue;
+        int r = ru_char((uint8_t)code, shifted);
+        return r ? r : c;
+    }
+    return c;
+}
+
+/* Состояние модификаторов для горячих клавиш WM: бит 0 — Alt, бит 1 — Shift
+ * (те же значения, что WMC_MOD_ALT / WMC_MOD_SHIFT в gui/wm_conf.h). */
+int keyboard_get_mods(void) {
+    return (alt_down ? 1 : 0) | (shift_down ? 2 : 0);
 }
 
 char keyboard_getc_blocking(void) {

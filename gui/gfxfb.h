@@ -60,6 +60,9 @@ void gfxfb_span_rgb(int x, int y, int w, uint32_t rgb, uint32_t alpha255);
 void gfxfb_blit_alpha8(int x, int y, int w, int h, const uint8_t *mask, int stride,
                        uint32_t rgb);
 void gfxfb_blit_rgb(int x, int y, int w, int h, const uint32_t *src, int stride);
+/* Индексные пиксели (w*h байт) через палитру, с отсечением и ОДНОЙ грязной областью
+ * на всю картинку (put_pixel в цикле отмечал бы грязную область на каждый пиксель). */
+void gfxfb_blit_pal8(int x, int y, int w, int h, const uint8_t *src);
 uint32_t *gfxfb_backbuffer32(void);
 
 /* Без отметки грязной области — для фигур, которые отмечают её разом. */
@@ -75,6 +78,9 @@ void gfxfb_blend_cov_row(int x, int y, const uint16_t *cov, int n, int dir,
  * такой случай приходилось бы обрезать вручную в вызывающем коде. */
 void gfxfb_set_clip(int x, int y, int w, int h);
 void gfxfb_reset_clip(void);
+/* Базовое отсечение для WM: пересекается с прикладным и не сбрасывается приложениями. */
+void gfxfb_set_base_clip(int x, int y, int w, int h);
+void gfxfb_reset_base_clip(void);
 void gfxfb_clear(uint8_t color);
 
 /* Залить прямоугольник разом — на порядок дешевле, чем по пикселю. */
@@ -95,6 +101,8 @@ void gfxfb_present(void);
 /* Замер последнего вывода кадра: сколько микросекунд и сколько пикселей
  * ушло в память экрана. Для бенчмарка и поиска узких мест. */
 void gfxfb_last_present(uint32_t *us, uint32_t *pixels);
+/* Сколько пикселей реально записано в видеопамять последним gfxfb_present(). */
+uint32_t gfxfb_last_written(void);
 
 /* Прямой доступ к бэкбуферу — для быстрых операций вроде блита картинки
  * построчно, где проверка границ на каждый пиксель себя не окупает. */

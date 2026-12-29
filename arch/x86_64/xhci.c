@@ -22,6 +22,7 @@ volatile void *x86_64_map_mmio(uint64_t phys, size_t size);
 /* ---- Регистры xHCI ----------------------------------------------------- */
 #define XHCI_CAP_CAPLENGTH   0x00
 #define XHCI_CAP_HCSPARAMS1  0x04
+#define XHCI_CAP_HCSPARAMS2  0x08
 #define XHCI_CAP_HCCPARAMS1  0x10
 #define XHCI_CAP_DBOFF       0x14
 #define XHCI_CAP_RTSOFF      0x18
@@ -42,8 +43,12 @@ volatile void *x86_64_map_mmio(uint64_t phys, size_t size);
 #define PORTSC_CCS           (1u << 0)
 #define PORTSC_PED           (1u << 1)
 #define PORTSC_PR            (1u << 4)
+#define PORTSC_CSC           (1u << 17)
 #define PORTSC_PRC           (1u << 21)
 #define PORTSC_CHANGE_BITS   0x00FE0000u
+/* PED тоже RW1C: запись 1 ВЫКЛЮЧАЕТ порт, поэтому при read-modify-write
+ * этот бит, как и биты изменений, всегда пишется нулём. */
+#define PORTSC_RW1C_BITS     (PORTSC_CHANGE_BITS | PORTSC_PED)
 
 /* ---- TRB типы ---------------------------------------------------------- */
 #define TRB_TYPE_NORMAL        1
@@ -52,6 +57,7 @@ volatile void *x86_64_map_mmio(uint64_t phys, size_t size);
 #define TRB_TYPE_STATUS        4
 #define TRB_TYPE_LINK          6
 #define TRB_TYPE_ENABLE_SLOT   9
+#define TRB_TYPE_DISABLE_SLOT  10
 #define TRB_TYPE_ADDR_DEV      11
 #define TRB_TYPE_CONF_EP       12
 #define TRB_TYPE_EVAL_CTX      13
@@ -95,6 +101,19 @@ typedef struct {
 #define EVT_RING_SIZE   64
 #define XFER_RING_SIZE  32
 #define MAX_HUB_DEPTH   5
+#define ROOT_SCAN_MS    250u
+#define HUB_SCAN_MS     500u
+
+/* Занятый слот. Место в дереве USB задаётся тройкой root_port/route/depth. */
+typedef struct {
+    uint8_t  used;
+    uint8_t  root_port;
+    uint8_t  depth;
+    uint8_t  speed;
+    uint8_t  tt_slot, tt_port;
+    uint8_t  hub_ports;      /* 0 — не хаб */
+    uint32_t route;
+} usb_dev_t;
 
 typedef struct {
     int               index;
@@ -116,6 +135,8 @@ typedef struct {
     uint32_t ep0_idx[MAX_SLOTS + 1];
     uint32_t ep0_cycle[MAX_SLOTS + 1];
 
+    usb_dev_t devs[MAX_SLOTS + 1];
+
     uint64_t          dcbaa[MAX_SLOTS + 1]             __attribute__((aligned(64)));
     xhci_trb_t        cmd_ring[CMD_RING_SIZE]          __attribute__((aligned(64)));
     xhci_trb_t        evt_ring[EVT_RING_SIZE]          __attribute__((aligned(64)));
@@ -125,6 +146,7 @@ typedef struct {
 } xhci_ctrl_t;
 
 typedef struct {
+    uint8_t  used;
     uint8_t  active;
     uint8_t  ctrl_idx;
     uint8_t  slot;
@@ -140,12 +162,20 @@ static int             g_ctrl_count = 0;
 /* Общие буферы для синхронной инициализации устройств */
 static uint8_t         g_input_ctx[33 * 64] __attribute__((aligned(64)));
 static uint8_t         g_ctrl_buf[256]      __attribute__((aligned(64)));
+static uint8_t         g_report_desc[1024]  __attribute__((aligned(1024)));
 
 /* Пул Interrupt IN endpoint'ов (HID) поверх всех контроллеров */
 static intr_ep_state_t g_intr[XHCI_MAX_HID_DEVS];
 static xhci_trb_t      g_intr_ring[XHCI_MAX_HID_DEVS][XFER_RING_SIZE] __attribute__((aligned(64)));
 static uint8_t         g_hid_buf[XHCI_MAX_HID_DEVS][64]               __attribute__((aligned(64)));
 static int             g_intr_count = 0;
+
+/* Scratchpad-буферы: рабочая память, которую требуют многие реальные
+ * контроллеры (HCSPARAMS2). Общий пул на все контроллеры, 2 МиБ. */
+#define XHCI_SCRATCH_PAGES 512u
+static uint8_t  g_scratch[XHCI_SCRATCH_PAGES][4096] __attribute__((aligned(4096)));
+static uint64_t g_scratch_ptrs[XHCI_SCRATCH_PAGES]  __attribute__((aligned(4096)));
+static uint32_t g_scratch_used = 0;
 
 /* ---- Утилиты ----------------------------------------------------------- */
 static void zero_mem(void *p, size_t n) {
@@ -267,34 +297,17 @@ static int wait_event(xhci_ctrl_t *c, uint32_t want_type, uint8_t want_slot, xhc
 
         uint32_t type = (copy.control >> 10) & 0x3F;
         uint8_t  slot = (uint8_t)((copy.control >> 24) & 0xFF);
-        if (type == want_type && (want_slot == 0 || slot == want_slot)) {
+        /* Ждём завершение именно EP0 (DCI 1): на том же слоте уже может
+         * прийти отчёт мыши, и его нельзя принять за ответ на запрос. */
+        uint8_t  ep   = (uint8_t)((copy.control >> 16) & 0x1F);
+        if (type == want_type && (want_slot == 0 || slot == want_slot) &&
+            (want_type != TRB_TYPE_TRANSFER_EV || ep == 1)) {
             if (out) *out = copy;
             return 1;
         }
         handle_event(c, &copy);
     }
     return 0;
-}
-
-void xhci_poll(void) {
-    for (int ci = 0; ci < g_ctrl_count; ci++) {
-        xhci_ctrl_t *c = &g_ctrls[ci];
-        if (!c->ready) continue;
-        for (int limit = 0; limit < 32; limit++) {
-            xhci_trb_t *ev = &c->evt_ring[c->evt_idx];
-            if ((ev->control & TRB_CYCLE) != c->evt_cycle)
-                break;
-            xhci_trb_t copy = *ev;
-            c->evt_idx++;
-            if (c->evt_idx == EVT_RING_SIZE) {
-                c->evt_idx = 0;
-                c->evt_cycle ^= 1;
-            }
-            uint64_t erdp = x86_64_virt_to_phys(&c->evt_ring[c->evt_idx]) | (1ULL << 3);
-            mmio_w64(c->rt, 0x20 + 0x18, erdp);
-            handle_event(c, &copy);
-        }
-    }
 }
 
 /* ---- Control Transfer по EP0 ------------------------------------------- */
@@ -351,6 +364,37 @@ static int control_transfer(xhci_ctrl_t *c, uint8_t slot, uint8_t bmReq, uint8_t
     return (cc == 1 || cc == 13);
 }
 
+/* ---- Отключение --------------------------------------------------------- */
+static void release_slot(xhci_ctrl_t *c, uint8_t slot) {
+    for (int i = 0; i < g_intr_count; i++) {
+        intr_ep_state_t *st = &g_intr[i];
+        if (!st->used || st->ctrl_idx != c->index || st->slot != slot) continue;
+        if (st->active) usb_hid_unregister_device(i);
+        st->active = 0;
+        st->used = 0;
+    }
+    cmd_ring_push(c, 0, 0, ((uint32_t)TRB_TYPE_DISABLE_SLOT << 10) |
+                           ((uint32_t)slot << 24));
+    xhci_trb_t ev;
+    wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev);
+    c->dcbaa[slot] = 0;
+    c->devs[slot].used = 0;
+}
+
+/* Освобождает устройство в данной точке дерева и всё, что за ним. */
+static void remove_subtree(xhci_ctrl_t *c, uint8_t root_port,
+                           uint32_t route, uint8_t depth) {
+    uint32_t mask = (1u << (depth * 4u)) - 1u;
+    for (uint8_t slot = 1; slot <= MAX_SLOTS; slot++) {
+        usb_dev_t *d = &c->devs[slot];
+        if (d->used && d->root_port == root_port && d->depth >= depth &&
+            (d->route & mask) == route) {
+            release_slot(c, slot);
+            serial_write("[x86_64] USB device disconnected\n");
+        }
+    }
+}
+
 /* ---- Перечисление устройств и хабов ------------------------------------ */
 static uint16_t speed_to_mps0(uint8_t speed) {
     if (speed == 3) return 64;   /* High Speed */
@@ -361,6 +405,9 @@ static uint16_t speed_to_mps0(uint8_t speed) {
 static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_str,
                              uint8_t speed, uint8_t depth,
                              uint8_t tt_hub_slot, uint8_t tt_port);
+static void hub_port_attach(xhci_ctrl_t *c, uint8_t slot, uint8_t p);
+static int hub_port_status(xhci_ctrl_t *c, uint8_t slot, uint8_t p,
+                           uint16_t *status, uint16_t *change);
 
 static void setup_hub(xhci_ctrl_t *c, uint8_t slot, uint8_t cfg_val, uint8_t dev_proto,
                       uint8_t root_port, uint32_t route_str, uint8_t speed, uint8_t depth,
@@ -422,74 +469,88 @@ static void setup_hub(xhci_ctrl_t *c, uint8_t slot, uint8_t cfg_val, uint8_t dev
     }
     delay_ms(pwr_delay);
 
-    /* 5. Опрашиваем и сбрасываем подключённые порты хаба */
+    c->devs[slot].hub_ports = num_ports;
+
+    /* 5. Подключаем то, что уже воткнуто */
     for (uint8_t p = 1; p <= num_ports; p++) {
-        uint8_t st[4] = {0, 0, 0, 0};
-        if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
+        uint16_t pstat, pchg;
+        if (!hub_port_status(c, slot, p, &pstat, &pchg))
             continue;
-        for (int i = 0; i < 4; i++) st[i] = g_ctrl_buf[i];
-        uint16_t pstat = (uint16_t)(st[0] | (st[1] << 8));
-        if (!(pstat & USB_HUB_PS_CONNECTION))
-            continue;
-
-        /* Сброс порта */
-        if (!control_transfer(c, slot, 0x23, 3, USB_HUB_FEAT_PORT_RESET, p, 0, NULL))
-            continue;
-
-        uint16_t pchg = 0;
-        for (int t = 0; t < 40; t++) {
-            delay_ms(5);
-            if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
-                break;
-            pstat = (uint16_t)(g_ctrl_buf[0] | (g_ctrl_buf[1] << 8));
-            pchg  = (uint16_t)(g_ctrl_buf[2] | (g_ctrl_buf[3] << 8));
-            if ((pchg & USB_HUB_PC_RESET) || !(pstat & USB_HUB_PS_RESET))
-                break;
-        }
-        control_transfer(c, slot, 0x23, 1, USB_HUB_FEAT_C_PORT_RESET, p, 0, NULL);
         control_transfer(c, slot, 0x23, 1, USB_HUB_FEAT_C_PORT_CONN, p, 0, NULL);
-        delay_ms(20);
-
-        if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
-            continue;
-        pstat = (uint16_t)(g_ctrl_buf[0] | (g_ctrl_buf[1] << 8));
-        if (!(pstat & USB_HUB_PS_ENABLE))
-            continue;
-
-        uint8_t child_speed;
-        if (speed >= 4) {
-            child_speed = 4; /* SuperSpeed */
-        } else if (pstat & USB_HUB_PS_LOW_SPEED) {
-            child_speed = 2; /* Low Speed */
-        } else if (pstat & USB_HUB_PS_HIGH_SPEED) {
-            child_speed = 3; /* High Speed */
-        } else {
-            child_speed = 1; /* Full Speed */
-        }
-
-        uint32_t child_route = route_str | ((uint32_t)(p & 0x0Fu) << (depth * 4u));
-        uint8_t child_tt_slot = tt_hub_slot;
-        uint8_t child_tt_port = tt_port;
-        if (speed == 3 && (child_speed == 1 || child_speed == 2)) {
-            child_tt_slot = slot;
-            child_tt_port = p;
-        }
-
-        enumerate_device(c, root_port, child_route, child_speed,
-                         (uint8_t)(depth + 1), child_tt_slot, child_tt_port);
+        if (pstat & USB_HUB_PS_CONNECTION)
+            hub_port_attach(c, slot, p);
     }
 }
 
-static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_str,
-                             uint8_t speed, uint8_t depth,
-                             uint8_t tt_hub_slot, uint8_t tt_port) {
-    /* 1. Enable Slot */
-    cmd_ring_push(c, 0, 0, (uint32_t)TRB_TYPE_ENABLE_SLOT << 10);
+/* Читает wPortStatus/wPortChange порта хаба. */
+static int hub_port_status(xhci_ctrl_t *c, uint8_t slot, uint8_t p,
+                           uint16_t *status, uint16_t *change) {
+    if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
+        return 0;
+    *status = (uint16_t)(g_ctrl_buf[0] | (g_ctrl_buf[1] << 8));
+    *change = (uint16_t)(g_ctrl_buf[2] | (g_ctrl_buf[3] << 8));
+    return 1;
+}
+
+/* Сбрасывает занятый порт хаба и перечисляет устройство на нём. */
+static void hub_port_attach(xhci_ctrl_t *c, uint8_t slot, uint8_t p) {
+    const usb_dev_t h = c->devs[slot];
+    uint8_t  speed = h.speed, depth = h.depth, root_port = h.root_port;
+    uint8_t  tt_hub_slot = h.tt_slot, tt_port = h.tt_port;
+    uint32_t route_str = h.route;
+    uint16_t pstat, pchg;
+
+    /* Сброс порта */
+    if (!control_transfer(c, slot, 0x23, 3, USB_HUB_FEAT_PORT_RESET, p, 0, NULL))
+        return;
+
+    pchg = 0;
+    for (int t = 0; t < 40; t++) {
+        delay_ms(5);
+        if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
+            break;
+        pstat = (uint16_t)(g_ctrl_buf[0] | (g_ctrl_buf[1] << 8));
+        pchg  = (uint16_t)(g_ctrl_buf[2] | (g_ctrl_buf[3] << 8));
+        if ((pchg & USB_HUB_PC_RESET) || !(pstat & USB_HUB_PS_RESET))
+            break;
+    }
+    control_transfer(c, slot, 0x23, 1, USB_HUB_FEAT_C_PORT_RESET, p, 0, NULL);
+    control_transfer(c, slot, 0x23, 1, USB_HUB_FEAT_C_PORT_CONN, p, 0, NULL);
+    delay_ms(20);
+
+    if (!control_transfer(c, slot, 0xA3, 0, 0, p, 4, g_ctrl_buf))
+        return;
+    pstat = (uint16_t)(g_ctrl_buf[0] | (g_ctrl_buf[1] << 8));
+    if (!(pstat & USB_HUB_PS_ENABLE))
+        return;
+
+    uint8_t child_speed;
+    if (speed >= 4) {
+        child_speed = 4; /* SuperSpeed */
+    } else if (pstat & USB_HUB_PS_LOW_SPEED) {
+        child_speed = 2; /* Low Speed */
+    } else if (pstat & USB_HUB_PS_HIGH_SPEED) {
+        child_speed = 3; /* High Speed */
+    } else {
+        child_speed = 1; /* Full Speed */
+    }
+
+    uint32_t child_route = route_str | ((uint32_t)(p & 0x0Fu) << (depth * 4u));
+    uint8_t child_tt_slot = tt_hub_slot;
+    uint8_t child_tt_port = tt_port;
+    if (speed == 3 && (child_speed == 1 || child_speed == 2)) {
+        child_tt_slot = slot;
+        child_tt_port = p;
+    }
+
+    enumerate_device(c, root_port, child_route, child_speed,
+                     (uint8_t)(depth + 1), child_tt_slot, child_tt_port);
+}
+
+static int configure_device(xhci_ctrl_t *c, uint8_t slot, uint8_t root_port,
+                            uint32_t route_str, uint8_t speed, uint8_t depth,
+                            uint8_t tt_hub_slot, uint8_t tt_port) {
     xhci_trb_t ev;
-    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return;
-    if (((ev.status >> 24) & 0xFF) != 1) return;
-    uint8_t slot = (uint8_t)((ev.control >> 24) & 0xFF);
-    if (slot == 0 || slot > MAX_SLOTS) return;
 
     /* 2. Address Device */
     uint16_t mps0 = speed_to_mps0(speed);
@@ -517,13 +578,13 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
 
     cmd_ring_push(c, x86_64_virt_to_phys(g_input_ctx), 0,
                   ((uint32_t)TRB_TYPE_ADDR_DEV << 10) | ((uint32_t)slot << 24));
-    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return;
-    if (((ev.status >> 24) & 0xFF) != 1) return;
+    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return 0;
+    if (((ev.status >> 24) & 0xFF) != 1) return 0;
 
     /* 3. Get Device Descriptor (сначала 8 байт для уточнения bMaxPacketSize0) */
     zero_mem(g_ctrl_buf, 64);
     if (!control_transfer(c, slot, 0x80, 6, 0x0100, 0, 8, g_ctrl_buf))
-        return;
+        return 0;
 
     uint16_t real_mps0 = g_ctrl_buf[7];
     if (speed == 1 && (real_mps0 == 16 || real_mps0 == 32 || real_mps0 == 64)) {
@@ -538,7 +599,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     }
 
     if (!control_transfer(c, slot, 0x80, 6, 0x0100, 0, 18, g_ctrl_buf))
-        return;
+        return 0;
 
     uint8_t dev_class = g_ctrl_buf[4];
     uint8_t dev_proto = g_ctrl_buf[6];
@@ -546,11 +607,11 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     /* 4. Get Configuration Descriptor */
     zero_mem(g_ctrl_buf, 256);
     if (!control_transfer(c, slot, 0x80, 6, 0x0200, 0, 9, g_ctrl_buf))
-        return;
+        return 0;
     uint16_t total_len = (uint16_t)(g_ctrl_buf[2] | (g_ctrl_buf[3] << 8));
     if (total_len > 256) total_len = 256;
     if (!control_transfer(c, slot, 0x80, 6, 0x0200, 0, total_len, g_ctrl_buf))
-        return;
+        return 0;
 
     uint8_t cfg_val = g_ctrl_buf[5];
 
@@ -558,7 +619,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     if (dev_class == 0x09) {
         setup_hub(c, slot, cfg_val, dev_proto, root_port, route_str,
                   speed, depth, tt_hub_slot, tt_port);
-        return;
+        return c->devs[slot].hub_ports != 0;
     }
 
     /* Собираем все HID Boot интерфейсы (поддержка composite клавиатура+мышь) */
@@ -568,6 +629,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
         uint8_t  dci;
         uint8_t  interval;
         uint16_t mps;
+        uint16_t desc_len;   /* длина HID Report Descriptor */
     } hid_if_t;
 
     hid_if_t hids[4];
@@ -576,6 +638,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     uint16_t pos = 0;
     int in_hid_boot = 0;
     uint8_t cur_iface = 0, cur_proto = 0;
+    uint16_t cur_desc_len = 0;
     int is_hub_iface = 0;
 
     while (pos + 2 <= total_len) {
@@ -594,9 +657,13 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
                 in_hid_boot = 1;
                 cur_iface   = g_ctrl_buf[pos + 2];
                 cur_proto   = pro;
+                cur_desc_len = 0;
             } else {
                 in_hid_boot = 0;
             }
+        } else if (dtype == 0x21 && dlen >= 9 && in_hid_boot) { /* HID Descriptor */
+            if (g_ctrl_buf[pos + 6] == 0x22)
+                cur_desc_len = (uint16_t)(g_ctrl_buf[pos + 7] | (g_ctrl_buf[pos + 8] << 8));
         } else if (dtype == 5 && dlen >= 7 && in_hid_boot) { /* Endpoint Descriptor */
             uint8_t addr = g_ctrl_buf[pos + 2];
             uint8_t attr = g_ctrl_buf[pos + 3];
@@ -611,6 +678,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
                     hids[nhids].dci      = dci;
                     hids[nhids].interval = g_ctrl_buf[pos + 6];
                     hids[nhids].mps      = mps;
+                    hids[nhids].desc_len = cur_desc_len;
                     nhids++;
                 }
                 in_hid_boot = 0; /* ждём следующий интерфейс */
@@ -622,10 +690,10 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     if (is_hub_iface) {
         setup_hub(c, slot, cfg_val, dev_proto, root_port, route_str,
                   speed, depth, tt_hub_slot, tt_port);
-        return;
+        return c->devs[slot].hub_ports != 0;
     }
 
-    if (nhids == 0) return;
+    if (nhids == 0) return 0;
 
     /* 5. Configure Endpoint сразу для всех найденных HID Interrupt IN */
     zero_mem(g_input_ctx, sizeof(g_input_ctx));
@@ -637,8 +705,11 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
     int nalloc = 0;
 
     for (int i = 0; i < nhids; i++) {
-        if (g_intr_count >= XHCI_MAX_HID_DEVS) break;
-        int hid_id = g_intr_count++;
+        int hid_id = 0;
+        while (hid_id < XHCI_MAX_HID_DEVS && g_intr[hid_id].used) hid_id++;
+        if (hid_id == XHCI_MAX_HID_DEVS) break;
+        if (hid_id >= g_intr_count) g_intr_count = hid_id + 1;
+        g_intr[hid_id].used = 1;
         allocated[nalloc++] = hid_id;
 
         zero_mem(g_intr_ring[hid_id], sizeof(g_intr_ring[hid_id]));
@@ -665,7 +736,7 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
         epc[4] = (uint32_t)hids[i].mps;
     }
 
-    if (nalloc == 0) return;
+    if (nalloc == 0) return 0;
 
     icc[1] = add_flags;
     sc = (uint32_t *)ctx_ptr(c, g_input_ctx, 1);
@@ -675,23 +746,79 @@ static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_s
 
     cmd_ring_push(c, x86_64_virt_to_phys(g_input_ctx), 0,
                   ((uint32_t)TRB_TYPE_CONF_EP << 10) | ((uint32_t)slot << 24));
-    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return;
-    if (((ev.status >> 24) & 0xFF) != 1) return;
+    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return 0;
+    if (((ev.status >> 24) & 0xFF) != 1) return 0;
 
     /* 6. SET_CONFIGURATION + SET_PROTOCOL(Boot) + SET_IDLE(0) */
     if (!control_transfer(c, slot, 0x00, 9, cfg_val, 0, 0, NULL))
-        return;
+        return 0;
 
     for (int i = 0; i < nalloc; i++) {
-        control_transfer(c, slot, 0x21, 11, 0, hids[i].iface, 0, NULL);
+        int hid_id = allocated[i];
+        usb_hid_register_device(hid_id, hids[i].proto, hids[i].mps);
+
+        /* Мышь: формат берём из её Report Descriptor. Не все устройства
+         * честно переходят в Boot Protocol, и оси тогда «съезжают». */
+        int report_len = 0;
+        uint16_t dl = hids[i].desc_len;
+        if (hids[i].proto == 2 && dl > 0 && dl <= sizeof(g_report_desc)) {
+            zero_mem(g_report_desc, sizeof(g_report_desc));
+            if (control_transfer(c, slot, 0x81, 6, 0x2200, hids[i].iface, dl, g_report_desc))
+                report_len = usb_hid_set_report_descriptor(hid_id, g_report_desc, dl);
+        }
+        /* SET_PROTOCOL: 1 — Report, 0 — Boot */
+        control_transfer(c, slot, 0x21, 11, report_len ? 1 : 0, hids[i].iface, 0, NULL);
+
+        /* Отчёт может быть длиннее одного пакета. */
+        if (report_len > hids[i].mps) {
+            uint32_t want = ((uint32_t)report_len + hids[i].mps - 1u) /
+                            hids[i].mps * hids[i].mps;
+            g_intr[hid_id].max_pkt = (uint16_t)(want > 64u ? 64u : want);
+        }
+    }
+
+    /* SET_IDLE — после настройки всех интерфейсов: мыши нередко отвечают на
+     * него STALL, и следующие запросы по EP0 уже не прошли бы. */
+    for (int i = 0; i < nalloc; i++)
         control_transfer(c, slot, 0x21, 10, 0, hids[i].iface, 0, NULL);
 
-        int hid_id = allocated[i];
-        g_intr[hid_id].active = 1;
-        usb_hid_register_device(hid_id, hids[i].proto, hids[i].mps);
-        intr_arm(hid_id);
+    for (int i = 0; i < nalloc; i++) {
+        g_intr[allocated[i]].active = 1;
+        intr_arm(allocated[i]);
     }
+    return 1;
 }
+
+static void enumerate_device(xhci_ctrl_t *c, uint8_t root_port, uint32_t route_str,
+                             uint8_t speed, uint8_t depth,
+                             uint8_t tt_hub_slot, uint8_t tt_port) {
+    /* 1. Enable Slot */
+    cmd_ring_push(c, 0, 0, (uint32_t)TRB_TYPE_ENABLE_SLOT << 10);
+    xhci_trb_t ev;
+    if (!wait_event(c, TRB_TYPE_CMD_COMP_EV, 0, &ev)) return;
+    if (((ev.status >> 24) & 0xFF) != 1) return;
+    uint8_t slot = (uint8_t)((ev.control >> 24) & 0xFF);
+    if (slot == 0 || slot > MAX_SLOTS) return;
+
+    usb_dev_t *d = &c->devs[slot];
+    d->used = 1;
+    d->root_port = root_port;
+    d->route = route_str;
+    d->speed = speed;
+    d->depth = depth;
+    d->tt_slot = tt_hub_slot;
+    d->tt_port = tt_port;
+    d->hub_ports = 0;
+
+    /* Неудача или неподдерживаемое устройство: слот сразу возвращаем,
+     * иначе после нескольких переподключений они закончатся. */
+    if (!configure_device(c, slot, root_port, route_str, speed, depth,
+                          tt_hub_slot, tt_port))
+        release_slot(c, slot);
+    else
+        serial_write("[x86_64] USB device connected\n");
+}
+
 
 static void setup_root_port(xhci_ctrl_t *c, uint8_t port_idx) {
     uint32_t port_off = XHCI_OP_PORTSC_BASE + (uint32_t)port_idx * 0x10u;
@@ -700,13 +827,13 @@ static void setup_root_port(xhci_ctrl_t *c, uint8_t port_idx) {
         return;
 
     if (!(portsc & PORTSC_PED)) {
-        mmio_w32(c->op, port_off, (portsc & ~PORTSC_CHANGE_BITS) | PORTSC_PR);
+        mmio_w32(c->op, port_off, (portsc & ~PORTSC_RW1C_BITS) | PORTSC_PR);
         for (int t = 0; t < 40; t++) {
             delay_ms(5);
             portsc = mmio_r32(c->op, port_off);
             if (portsc & PORTSC_PRC) break;
         }
-        mmio_w32(c->op, port_off, (portsc & ~PORTSC_CHANGE_BITS) | PORTSC_PRC);
+        mmio_w32(c->op, port_off, (portsc & ~PORTSC_RW1C_BITS) | PORTSC_PRC);
         delay_ms(20);
         portsc = mmio_r32(c->op, port_off);
     }
@@ -715,6 +842,60 @@ static void setup_root_port(xhci_ctrl_t *c, uint8_t port_idx) {
 
     uint8_t speed = (uint8_t)((portsc >> 10) & 0xF);
     enumerate_device(c, (uint8_t)(port_idx + 1), 0, speed, 0, 0, 0);
+}
+
+/* ---- Горячее подключение ----------------------------------------------- */
+static void scan_root_ports(xhci_ctrl_t *c) {
+    for (uint8_t p = 0; p < c->max_ports; p++) {
+        uint32_t off = XHCI_OP_PORTSC_BASE + (uint32_t)p * 0x10u;
+        uint32_t portsc = mmio_r32(c->op, off);
+        if (!(portsc & PORTSC_CSC)) continue;
+        mmio_w32(c->op, off, (portsc & ~PORTSC_RW1C_BITS) | PORTSC_CSC);
+
+        remove_subtree(c, (uint8_t)(p + 1), 0, 0);
+        if (mmio_r32(c->op, off) & PORTSC_CCS) {
+            delay_ms(100);              /* дребезг контактов */
+            setup_root_port(c, p);
+        }
+    }
+}
+
+static void scan_hubs(xhci_ctrl_t *c) {
+    for (uint8_t slot = 1; slot <= MAX_SLOTS; slot++) {
+        for (uint8_t p = 1; c->devs[slot].used && p <= c->devs[slot].hub_ports; p++) {
+            uint16_t pstat, pchg;
+            if (!hub_port_status(c, slot, p, &pstat, &pchg))
+                break;                  /* сам хаб, вероятно, уже выдернут */
+            if (!(pchg & 0x0001u)) continue; /* C_PORT_CONNECTION */
+            control_transfer(c, slot, 0x23, 1, USB_HUB_FEAT_C_PORT_CONN, p, 0, NULL);
+
+            const usb_dev_t *h = &c->devs[slot];
+            uint32_t route = h->route | ((uint32_t)p << (h->depth * 4u));
+            remove_subtree(c, h->root_port, route, (uint8_t)(h->depth + 1));
+            if (pstat & USB_HUB_PS_CONNECTION) {
+                delay_ms(100);
+                hub_port_attach(c, slot, p);
+            }
+        }
+    }
+}
+
+/* Вызывается только из xhci_poll(), не из обработчика событий: перечисление
+ * само ждёт события, и повторный вход сломал бы его. */
+static void hotplug_poll(void) {
+    static uint64_t next_root, next_hub;
+    uint64_t now = hal_time_ms();
+    if (now < next_root) return;
+    next_root = now + ROOT_SCAN_MS;
+
+    int hubs = now >= next_hub;
+    if (hubs) next_hub = now + HUB_SCAN_MS;
+
+    for (int ci = 0; ci < g_ctrl_count; ci++) {
+        if (!g_ctrls[ci].ready) continue;
+        scan_root_ports(&g_ctrls[ci]);
+        if (hubs) scan_hubs(&g_ctrls[ci]);
+    }
 }
 
 /* ---- BIOS/UEFI Handoff ------------------------------------------------- */
@@ -741,6 +922,24 @@ static void xhci_bios_handoff(xhci_ctrl_t *c, uint32_t hccparams1) {
         if (next == 0) break;
         off += (uint32_t)next << 2;
     }
+}
+
+static int setup_scratchpad(xhci_ctrl_t *c) {
+    uint32_t p2 = mmio_r32(c->cap, XHCI_CAP_HCSPARAMS2);
+    uint32_t count = (((p2 >> 21) & 0x1Fu) << 5) | ((p2 >> 27) & 0x1Fu);
+    if (count == 0) return 1;
+
+    /* Массив указателей должен быть выровнен на 64 байта (8 элементов). */
+    uint32_t first = (g_scratch_used + 7u) & ~7u;
+    if (first + count > XHCI_SCRATCH_PAGES) return 0;
+
+    for (uint32_t i = first; i < first + count; i++) {
+        zero_mem(g_scratch[i], sizeof(g_scratch[i]));
+        g_scratch_ptrs[i] = x86_64_virt_to_phys(g_scratch[i]);
+    }
+    c->dcbaa[0] = x86_64_virt_to_phys(&g_scratch_ptrs[first]);
+    g_scratch_used = first + count;
+    return 1;
 }
 
 static int init_one_controller(xhci_ctrl_t *c, int idx, const pci_addr_t *addr) {
@@ -788,6 +987,11 @@ static int init_one_controller(xhci_ctrl_t *c, int idx, const pci_addr_t *addr) 
         delay_ms(5);
     }
 
+    if (!setup_scratchpad(c)) {
+        serial_write("[x86_64] xHCI: not enough scratchpad memory\n");
+        return 0;
+    }
+
     c->cmd_idx = 0; c->cmd_cycle = 1;
     c->evt_idx = 0; c->evt_cycle = 1;
 
@@ -813,6 +1017,9 @@ static int init_one_controller(xhci_ctrl_t *c, int idx, const pci_addr_t *addr) 
     serial_write("[x86_64] xHCI controller initialized, scanning ports...\n");
 
     for (uint8_t p = 0; p < c->max_ports; p++) {
+        uint32_t off = XHCI_OP_PORTSC_BASE + (uint32_t)p * 0x10u;
+        uint32_t portsc = mmio_r32(c->op, off);
+        mmio_w32(c->op, off, (portsc & ~PORTSC_RW1C_BITS) | PORTSC_CSC);
         setup_root_port(c, p);
     }
     return 1;
@@ -834,6 +1041,28 @@ int xhci_init(void) {
             g_ctrl_count++;
     }
     return g_ctrl_count > 0;
+}
+
+void xhci_poll(void) {
+    for (int ci = 0; ci < g_ctrl_count; ci++) {
+        xhci_ctrl_t *c = &g_ctrls[ci];
+        if (!c->ready) continue;
+        for (int limit = 0; limit < 32; limit++) {
+            xhci_trb_t *ev = &c->evt_ring[c->evt_idx];
+            if ((ev->control & TRB_CYCLE) != c->evt_cycle)
+                break;
+            xhci_trb_t copy = *ev;
+            c->evt_idx++;
+            if (c->evt_idx == EVT_RING_SIZE) {
+                c->evt_idx = 0;
+                c->evt_cycle ^= 1;
+            }
+            uint64_t erdp = x86_64_virt_to_phys(&c->evt_ring[c->evt_idx]) | (1ULL << 3);
+            mmio_w64(c->rt, 0x20 + 0x18, erdp);
+            handle_event(c, &copy);
+        }
+    }
+    hotplug_poll();
 }
 
 int xhci_is_ready(void) { return g_ctrl_count > 0; }
