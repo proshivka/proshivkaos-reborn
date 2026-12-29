@@ -81,6 +81,8 @@ void gconsole_putc(gconsole_t *gc, char c);
 /* Сразу символ по коду Юникода (то, что отдаёт экранная клавиатура). */
 void gconsole_putcp(gconsole_t *gc, uint32_t cp);
 void gconsole_write(gconsole_t *gc, const char *s);
+int  gconsole_dirty_span(gconsole_t *gc, int *top_y, int *bottom_y);   /* см. gconsole.c */
+void gconsole_set_valid(gconsole_t *gc, int valid);
 void gconsole_render(gconsole_t *gc);   /* пересчитывает перенос строк и рисует */
 
 void gconsole_set_colors(gconsole_t *gc, uint8_t fg, uint8_t bg);

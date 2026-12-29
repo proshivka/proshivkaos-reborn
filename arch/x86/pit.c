@@ -63,6 +63,22 @@ void pit_calibrate(void) {
     g_tsc_start = rdtsc();
 }
 
+/* Активная задержка в микросекундах на TSC. Нужна драйверам, у которых
+ * изготовитель железа расписал паузы в мкс (последовательности PHY у Wi-Fi):
+ * миллисекундной мерки hal_time_ms() для них недостаточно. До калибровки
+ * (g_tsc_per_ms == 0) крутится грубый счётчик, чтобы не вернуться раньше срока. */
+void pit_delay_us(uint32_t us) {
+    if (g_tsc_per_ms == 0) {
+        for (volatile uint32_t i = 0; i < us * 64u; i++)
+            __asm__ volatile ("pause");
+        return;
+    }
+    uint64_t ticks = ((uint64_t)us * g_tsc_per_ms + 999u) / 1000u;
+    uint64_t end = rdtsc() + ticks;
+    while (rdtsc() < end)
+        __asm__ volatile ("pause");
+}
+
 uint64_t pit_uptime_ms(void) {
     if (g_tsc_per_ms == 0) return 0;
     return (rdtsc() - g_tsc_start) / g_tsc_per_ms;

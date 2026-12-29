@@ -68,6 +68,32 @@ ifeq ($(ARCH),x86)
 
 else ifeq ($(ARCH),x86_64)
 
+  # Select matching GNU ELF archiver utilities on macOS and other hosts.
+  # GNU make may provide the built-in AR=ar, so test its origin rather than
+  # using ?= (which would leave the host archiver selected).
+  ifeq ($(origin AR),default)
+    ifneq (, $(shell which x86_64-elf-ar 2>/dev/null))
+      AR := x86_64-elf-ar
+    else ifneq (, $(shell which x86_64-none-elf-ar 2>/dev/null))
+      AR := x86_64-none-elf-ar
+    else ifneq (, $(shell which x86_64-linux-gnu-ar 2>/dev/null))
+      AR := x86_64-linux-gnu-ar
+    else
+      AR := ar
+    endif
+  endif
+  ifeq ($(origin RANLIB),undefined)
+    ifneq (, $(shell which x86_64-elf-ranlib 2>/dev/null))
+      RANLIB := x86_64-elf-ranlib
+    else ifneq (, $(shell which x86_64-none-elf-ranlib 2>/dev/null))
+      RANLIB := x86_64-none-elf-ranlib
+    else ifneq (, $(shell which x86_64-linux-gnu-ranlib 2>/dev/null))
+      RANLIB := x86_64-linux-gnu-ranlib
+    else
+      RANLIB := ranlib
+    endif
+  endif
+
   ifeq ($(origin CC),default)
     ifneq (, $(shell which x86_64-elf-gcc 2>/dev/null))
       CC := x86_64-elf-gcc
@@ -344,6 +370,8 @@ else ifeq ($(ARCH),x86_64)
       arch/x86_64/xhci.c \
       arch/x86_64/usb_hid.c \
       arch/x86_64/ahci.c \
+      arch/x86_64/rtw8821ce.c \
+      arch/x86_64/rtw8821ce_fw.c \
       arch/x86/rtc.c \
       arch/x86/pit.c \
       arch/x86/pci.c \
@@ -453,7 +481,8 @@ GUI_SOURCES := $(CORE_SOURCES) $(GFX_COMMON_SOURCES) $(ARCH_BASE_SOURCES) \
     gui/window.c gui/wallpaper.c \
     gui/wallpaper_320x200.c gui/wallpaper_640x480.c gui/wallpaper_800x600.c \
     gui/cursor.c gui/gconsole.c gui/png.c gui/gif.c apps/editor.c \
-    gui/terminal_app.c gui/settings_app.c gui/files_app.c gui/image_app.c gui/wm.c
+    gui/terminal_app.c gui/settings_app.c gui/files_app.c gui/image_app.c gui/wm.c \
+    gui/wm_tile.c gui/wm_conf.c
 
 
 # User-mode syscall diagnostics share the HAL console API. GUI/touch profiles
@@ -594,7 +623,7 @@ BOOT_IMG_RAW:= $(BUILD)/proshivkaos_boot_uncompressed.img
 BOOT_IMG_SWAP:= $(BUILD)/proshivkaos_boot_swap.img
 ISO         := $(BUILD)/proshivkaos.iso
 
-.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso touch-iso-run iso-run image bootimg help mido disk disk-reset test-fs test-zip test-api test-cc test-pkg test-elf test-mem pkg-server user-test-elf user-abi-check musl-port-check musl-build musl-hello musl-clean cxxabi-build cxxabi-check cxxabi-clean gcc-runtime-build gcc-runtime-check gcc-runtime-clean libstdcxx-build libstdcxx-check libstdcxx-clean toolchain-build toolchain-install toolchain-clean toolchain-check
+.PHONY: all text gui touch clean run gui-run touch-run iso gui-iso touch-iso touch-iso-run iso-run image bootimg help mido disk disk-reset test-wm test-wm-render test-kbd test-fs test-zip test-api test-cc test-pkg test-rtw test-elf test-mem pkg-server user-test-elf user-abi-check userland-libs userland-net-check test-userland-libs musl-port-check musl-build musl-hello musl-clean cxxabi-build cxxabi-check cxxabi-clean gcc-runtime-build gcc-runtime-check gcc-runtime-clean libstdcxx-build libstdcxx-check libstdcxx-clean toolchain-build toolchain-install toolchain-clean toolchain-check jmsg jmsg-package jmsg-clean
 
 all: text
 
@@ -663,6 +692,121 @@ $(USER_ABI_CHECK_OBJ): tests/user_syscall_api.c userland/include/proshivkaos/sys
 	    -mcmodel=small -Iuserland/include -c $< -o $@
 user-abi-check: $(USER_ABI_CHECK_OBJ)
 	@echo "userland syscall header: compile OK"
+
+# Reusable Ring-3 libraries are built separately from the kernel. The current
+# user-mode syscall ABI and ELF test runtime are x86_64-only.
+USERLAND_LIB_BUILD := build/userland-$(ARCH)/lib
+USERLAND_LIB_CPPFLAGS := -Iuserland/include
+USERLAND_LIB_CFLAGS := $(ARCH_CC_TARGET) -m64 -mcmodel=small -std=gnu11 -O2 \
+                       -Wall -Wextra -Werror -ffreestanding -fno-builtin \
+                       -fno-stack-protector -fno-pic -fno-pie
+USERLAND_LIBS := $(USERLAND_LIB_BUILD)/libjson.a \
+                 $(USERLAND_LIB_BUILD)/libini.a \
+                 $(USERLAND_LIB_BUILD)/libwebsocket.a \
+                 $(USERLAND_LIB_BUILD)/libtls.a \
+                 $(USERLAND_LIB_BUILD)/libnet.a
+
+$(USERLAND_LIB_BUILD):
+	@mkdir -p $@
+
+$(USERLAND_LIB_BUILD)/json.o: lib/libjson/json.c userland/include/proshivkaos/json.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_LIB_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/ini.o: lib/libini/ini.c userland/include/proshivkaos/ini.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_LIB_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/websocket.o: lib/libwebsocket/websocket.c userland/include/proshivkaos/websocket.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_LIB_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/libjson.a: $(USERLAND_LIB_BUILD)/json.o
+	$(AR) rcs $@ $^
+	$(RANLIB) $@
+
+$(USERLAND_LIB_BUILD)/libini.a: $(USERLAND_LIB_BUILD)/ini.o
+	$(AR) rcs $@ $^
+	$(RANLIB) $@
+
+$(USERLAND_LIB_BUILD)/libwebsocket.a: $(USERLAND_LIB_BUILD)/websocket.o
+	$(AR) rcs $@ $^
+	$(RANLIB) $@
+
+
+# Userland networking wrappers and the existing freestanding TLS 1.3 engine.
+USERLAND_NET_CPPFLAGS := $(USERLAND_LIB_CPPFLAGS) -I. -Inet -Inet/ssh
+$(USERLAND_LIB_BUILD)/net.o: lib/libnet/net.c userland/include/proshivkaos/net.h userland/include/proshivkaos/syscall.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_engine.o: net/tls.c net/tls.h net/entropy.h net/ssh/sha2.h net/ssh/ed25519.h net/ssh/chachapoly.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_sha2.o: net/ssh/sha2.c net/ssh/sha2.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_ed25519.o: net/ssh/ed25519.c net/ssh/ed25519.h net/ssh/sha2.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_chachapoly.o: net/ssh/chachapoly.c net/ssh/chachapoly.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_entropy_user.o: lib/libtls/entropy_user.c net/entropy.h userland/include/proshivkaos/syscall.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/tls_api.o: lib/libtls/tls_api.c userland/include/proshivkaos/tls.h net/tls.h | $(USERLAND_LIB_BUILD)
+	$(CC) $(USERLAND_NET_CPPFLAGS) $(USERLAND_LIB_CFLAGS) -c $< -o $@
+
+$(USERLAND_LIB_BUILD)/libtls.a: $(USERLAND_LIB_BUILD)/tls_api.o $(USERLAND_LIB_BUILD)/tls_entropy_user.o $(USERLAND_LIB_BUILD)/tls_engine.o $(USERLAND_LIB_BUILD)/tls_sha2.o $(USERLAND_LIB_BUILD)/tls_ed25519.o $(USERLAND_LIB_BUILD)/tls_chachapoly.o
+	$(AR) rcs $@ $^
+	$(RANLIB) $@
+
+$(USERLAND_LIB_BUILD)/libnet.a: $(USERLAND_LIB_BUILD)/net.o
+	$(AR) rcs $@ $^
+	$(RANLIB) $@
+
+ifeq ($(ARCH),x86_64)
+userland-libs: $(USERLAND_LIBS) userland-net-check
+	@echo "userland static libraries: $(USERLAND_LIB_BUILD)"
+else
+userland-libs:
+	@echo "userland-libs currently requires ARCH=x86_64 (Ring-3 ABI is x86_64)" >&2
+	@exit 1
+endif
+
+HOSTCC ?= cc
+HOST_TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wpedantic -Iuserland/include
+TEST_USERLAND_JSON_INI := build/host-test-userland-json-ini
+TEST_USERLAND_WS := build/host-test-userland-websocket
+
+# Standalone Ring-3 command-line jmsg client, linked against the reusable system libraries.
+jmsg: userland-libs
+	$(MAKE) -C apps/jmsg ARCH=x86_64 \
+	    APP_CC=$(CC) APP_READELF=$(if $(filter x86_64-elf-gcc,$(CC)),x86_64-elf-readelf,$(if $(filter x86_64-none-elf-gcc,$(CC)),x86_64-none-elf-readelf,readelf)) \
+	    APP_NM=$(if $(filter x86_64-elf-gcc,$(CC)),x86_64-elf-nm,$(if $(filter x86_64-none-elf-gcc,$(CC)),x86_64-none-elf-nm,nm))
+
+jmsg-package: jmsg
+	python3 tools/pkg_server.py --pack build/userland-x86_64/apps/jmsg.elf \
+	    --name jmsg --version 1.0.0 --desc "jmsg WebSocket chat client" \
+	    -o build/userland-x86_64/apps/jmsg.ppkg
+
+jmsg-clean:
+	$(MAKE) -C apps/jmsg ARCH=x86_64 clean
+
+test-userland-libs:
+	@mkdir -p build
+	$(HOSTCC) $(HOST_TEST_CFLAGS) tests/userland_libs/test_json_ini.c \
+	    lib/libjson/json.c lib/libini/ini.c -o $(TEST_USERLAND_JSON_INI)
+	$(HOSTCC) $(HOST_TEST_CFLAGS) tests/userland_libs/test_websocket.c \
+	    lib/libwebsocket/websocket.c -o $(TEST_USERLAND_WS)
+	./$(TEST_USERLAND_JSON_INI)
+	./$(TEST_USERLAND_WS)
+
+USERLAND_NET_CHECK_OBJ := $(OBJDIR)/tests/userland_net_api.o
+$(USERLAND_NET_CHECK_OBJ): tests/userland_libs/test_net_api.c userland/include/proshivkaos/net.h userland/include/proshivkaos/tls.h userland/include/proshivkaos/syscall.h $(CFLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
+	    -fno-builtin -Wall -Wextra -Werror -O2 -mno-red-zone -mcmodel=small \
+	    -Iuserland/include -c $< -o $@
+userland-net-check: $(USERLAND_NET_CHECK_OBJ)
+	@echo "userland networking API: compile OK"
 
 text: $(KERNEL_ELF)
 $(KERNEL_ELF): $(TEXT_OBJ) $(LINKER_SCRIPT)
@@ -1044,6 +1188,21 @@ endif
 #  Проверка слоя сохранения на хосте (без QEMU и кросс-компилятора)
 # ============================================================================
 HOSTCC ?= cc
+test-wm:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Igui \
+	    tools/wm_tile_test.c gui/wm_tile.c gui/wm_conf.c -o build/wm_tile_test
+	./build/wm_tile_test
+
+test-kbd:
+	@mkdir -p build/kbt
+	cp arch/x86/keyboard.c build/kbt/keyboard.c
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Itools/testinc -Ihal tools/keyboard_layout_test.c build/kbt/keyboard.c -o build/kbt/test
+	./build/kbt/test
+
+test-wm-render:
+	sh tools/wm_render_check.sh 800x600 1 2 3
+
 test-fs:
 	@mkdir -p build
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Ihal -Ifs \
@@ -1056,6 +1215,12 @@ test-zip:
 	    tools/zip_test.c apps/zip.c fs/ramfs.c fs/ramfs_persist.c \
 	    -o build/zip_test
 	./build/zip_test
+
+test-rtw:
+	@mkdir -p build
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O2 -DRTW8821CE_TEST -Ihal -Iarch/x86 \
+	    tools/rtw8821ce_test.c arch/x86_64/rtw8821ce.c arch/x86_64/rtw8821ce_fw.c -o build/rtw8821ce_test
+	./build/rtw8821ce_test
 
 test-mem:
 	@mkdir -p build
@@ -1138,6 +1303,9 @@ help:
 	@echo "  make test-zip                  проверить zip/unzip на хосте"
 	@echo "  make test-elf                  проверить ELF64 loader"
 	@echo "  make ARCH=x86_64 user-test-elf собрать ELF-тест Ring 3 (elf run)"
+	@echo "  make ARCH=x86_64 userland-libs  собрать системные static userland-библиотеки"
+	@echo "  make test-userland-libs        проверить JSON/INI/WebSocket-библиотеки"
+	@echo "  make userland-net-check       проверить сетевой API Userland"
 	@echo "  make test-mem                  проверить kernel heap"
 	@echo "  make musl-port-check           проверить syscall backend musl"
 	@echo "  make musl-build                собрать статическую musl 1.2.6"

@@ -73,6 +73,20 @@ long user_syscall_api_compile_check(char *path, char *buffer) {
     (void)pos_ppoll(0, 0, &ts, 0);
     (void)pos_pipe((int *)buffer);
     (void)pos_pipe2((int *)buffer, POS_O_NONBLOCK | POS_O_CLOEXEC);
+    struct pos_sockaddr_in peer = { .sin_family = POS_AF_INET,
+                                    .sin_port = 8080,
+                                    .sin_addr = {127, 0, 0, 1} };
+    long sock = pos_socket(POS_AF_INET, POS_SOCK_STREAM | POS_SOCK_CLOEXEC,
+                           POS_IPPROTO_TCP);
+    if (sock >= 0) {
+        (void)pos_connect((int)sock, &peer);
+        (void)pos_send((int)sock, buffer, 1, 0);
+        (void)pos_recv((int)sock, buffer, 1, POS_MSG_DONTWAIT);
+        (void)pos_shutdown((int)sock, POS_SHUT_RDWR);
+        (void)pos_close((int)sock);
+    }
+    (void)pos_net_resolve("localhost", (uint8_t *)buffer);
+    _Static_assert(sizeof(struct pos_sockaddr_in) == 16, "sockaddr_in ABI size");
     _Static_assert(POS_PIPE_BUF == 4096u, "pipe atomic write limit");
     (void)pos_clock_gettime(POS_CLOCK_REALTIME, &ts);
     (void)pos_clock_getres(POS_CLOCK_REALTIME, &ts);

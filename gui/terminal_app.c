@@ -885,6 +885,7 @@ static const char *const TERM_CMDS[] = {
     "date", "uptime", "neofetch", "df", "fsinfo", "echo", "apps", "cc", "c++", "cxx", "g++", "pkg", "run", "sh", "cmake", "ninja", "help",
     "zip", "unzip",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
+    "wifiprobe", "wifiprepare", "wifistart", "wifirx", "wifichan",
 };
 #define TERM_LOCAL_CMD_COUNT 29
 #define TERM_ALL_CMD_COUNT   (sizeof(TERM_CMDS) / sizeof(TERM_CMDS[0]))

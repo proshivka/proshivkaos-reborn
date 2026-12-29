@@ -252,12 +252,34 @@ int ramfs_rename(const char *old_path, const char *new_path) {
     ramfs_file_t *e = find_slot(norm_old);
     if (!e) return -1;
     if (e->is_dir && dir_has_children(norm_old)) return -1;
-    if (find_slot(norm_new)) return -1;
-    if (!e->is_dir && e->size > RAMFS_MAX_FILE_SIZE) return -2;
 
+    /* Существующий файл назначения заменяется. Каталоги не заменяем. */
+    ramfs_file_t *dst = find_slot(norm_new);
+    if (dst) {
+        if (dst->is_dir || e->is_dir) return -1;
+        dst->used = 0;
+        dst->is_dir = 0;
+        dst->is_symlink = 0;
+        dst->size = 0;
+        dst->path[0] = '\0';
+        dst->name[0] = '\0';
+        ramfs_persist_save(g_entries, (size_t)(dst - g_entries));
+    }
+
+    char old_path_copy[RAMFS_MAX_PATH_LEN];
+    str_copy(old_path_copy, e->path, sizeof(old_path_copy));
     str_copy(e->path, norm_new, sizeof(e->path));
     extract_name(norm_new, e->name, sizeof(e->name));
-    ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+
+    if (!e->is_dir && e->size > RAMFS_MAX_FILE_SIZE) {
+        if (ramfs_persist_rename(g_entries, (size_t)(e - g_entries)) != 0) {
+            str_copy(e->path, old_path_copy, sizeof(e->path));
+            extract_name(old_path_copy, e->name, sizeof(e->name));
+            return -1;
+        }
+    } else {
+        ramfs_persist_save(g_entries, (size_t)(e - g_entries));
+    }
     return 0;
 }
 

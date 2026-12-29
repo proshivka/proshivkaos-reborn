@@ -631,6 +631,42 @@ int main(void) {
     ramfs_init();
     CHECK(!ramfs_lookup("/bigrm") && pool_consistent());
 
+    /* Большой файл: rename сохраняет данные и карту кластеров на диске. */
+    ramfs_mkdir("/big");
+    ramfs_touch("/big/bigren");
+    fill_pat(bufA, WIN + 2 * (size_t)CB, 41);
+    CHECK(ramfs_write("/big/bigren", (const char *)bufA, WIN + 2 * (size_t)CB) == 0);
+    CHECK(ramfs_rename("/big/bigren", "/big/bigren2") == 0);
+    CHECK(!ramfs_lookup("/big/bigren") && has_big("/big/bigren2", WIN + 2 * (size_t)CB, 41));
+    ramfs_init();
+    CHECK(!ramfs_lookup("/big/bigren") && has_big("/big/bigren2", WIN + 2 * (size_t)CB, 41) &&
+          pool_consistent());
+
+    /* rename маленького файла поверх большого освобождает кластеры цели. */
+    uint32_t fr1 = 0, tot1 = 0, fr2 = 0, tot2 = 0;
+    ramfs_space(&fr1, &tot1);
+    ramfs_touch("/big/small");
+    CHECK(ramfs_write("/big/small", "tiny", 4) == 0);
+    CHECK(ramfs_rename("/big/small", "/big/bigren2") == 0);
+    CHECK(has_content("/big/bigren2", "tiny"));
+    ramfs_space(&fr2, &tot2);
+    CHECK(fr2 == fr1 + 2 * (uint32_t)CB);
+    ramfs_init();
+    CHECK(has_content("/big/bigren2", "tiny") && !ramfs_lookup("/big/small") && pool_consistent());
+
+    /* rename большого файла поверх маленького заменяет содержимое. */
+    ramfs_touch("/big/bigsrc");
+    fill_pat(bufB, WIN + 1 * (size_t)CB, 42);
+    CHECK(ramfs_write("/big/bigsrc", (const char *)bufB, WIN + 1 * (size_t)CB) == 0);
+    CHECK(ramfs_rename("/big/bigsrc", "/big/bigren2") == 0);
+    CHECK(has_big("/big/bigren2", WIN + 1 * (size_t)CB, 42));
+    ramfs_init();
+    CHECK(has_big("/big/bigren2", WIN + 1 * (size_t)CB, 42) && !ramfs_lookup("/big/bigsrc") &&
+          pool_consistent());
+    CHECK(ramfs_rm("/big/bigren2") == 0);
+    ramfs_init();
+    CHECK(!ramfs_lookup("/big/bigren2") && pool_consistent());
+
     /* 21. Лимиты v3: максимальный абсолютный путь и все 512 записей. */
     have_disk = 0;
     ramfs_init();

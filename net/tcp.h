@@ -28,4 +28,11 @@ int tcp_recv(void *buf, size_t max, long limit);
 /* Закрыть соединение (посылает FIN, ждёт подтверждения недолго). */
 void tcp_close(void);
 
+/* Lightweight status/poll helpers for the Ring-3 socket adapter.  tcp_poll()
+ * processes at most one received IP packet and never waits. */
+void tcp_poll(void);
+int tcp_connected(void);
+size_t tcp_pending(void);
+int tcp_peer_closed(void);
+
 #endif

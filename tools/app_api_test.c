@@ -50,6 +50,31 @@ static uint64_t mock_time_ms(void) { return 12345u; }
 static uint64_t mock_uptime_s(void) { return 77u; }
 static uint64_t mock_uptime_poison(void) { return 999u; }
 
+static char g_stream_buf[64];
+static size_t g_stream_len = 0;
+static int g_stream_open = 0;
+static int mock_stream_begin(const char *path) {
+    if (strcmp(path, "/stream.bin") != 0) return -1;
+    g_stream_len = 0;
+    g_stream_open = 1;
+    return 0;
+}
+static int mock_stream_write(const void *data, size_t len) {
+    if (!g_stream_open || g_stream_len + len > sizeof(g_stream_buf)) return -1;
+    memcpy(g_stream_buf + g_stream_len, data, len);
+    g_stream_len += len;
+    return 0;
+}
+static int mock_stream_end(void) {
+    if (!g_stream_open) return -1;
+    g_stream_open = 0;
+    return 0;
+}
+static void mock_stream_abort(void) {
+    g_stream_open = 0;
+    g_stream_len = 0;
+}
+
 int app_main_args(int argc, char **argv) {
     assert(app_api_version() == POS_API_VERSION);
     assert(strcmp(app_os_version(), "0.8.0-test") == 0);
@@ -104,6 +129,10 @@ int main(void) {
     api.arch_name  = mock_arch;
     api.cpu_name   = mock_cpu;
     api.board_name = mock_board;
+    api.fs_stream_begin = mock_stream_begin;
+    api.fs_stream_write = mock_stream_write;
+    api.fs_stream_end   = mock_stream_end;
+    api.fs_stream_abort = mock_stream_abort;
 
     char *argv[] = { "testapp", "ok" };
     int rc = pos_app_entry(&api, 2, argv);
@@ -133,6 +162,25 @@ int main(void) {
     /* Совсем без таблицы — безопасный 0. */
     g_pos_api = NULL;
     assert(app_uptime_s() == 0u);
+
+    /* Потоковая запись: доступна в полной таблице. */
+    g_pos_api = &api;
+    assert(app_fs_stream_available() == 1);
+    assert(app_fs_stream_begin("/stream.bin") == 0);
+    assert(app_fs_stream_write("abc", 3) == 0);
+    assert(app_fs_stream_write("def", 3) == 0);
+    assert(app_fs_stream_end() == 0);
+    assert(g_stream_len == 6 && memcmp(g_stream_buf, "abcdef", 6) == 0);
+
+    /* Таблица от старого ядра без полей потоковой записи. */
+    pos_api_t old_no_stream = api;
+    old_no_stream.size = (uint32_t)offsetof(pos_api_t, fs_stream_begin);
+    g_pos_api = &old_no_stream;
+    assert(app_fs_stream_available() == 0);
+    assert(app_fs_stream_begin("/stream.bin") == -1);
+    assert(app_fs_stream_write("x", 1) == -1);
+    assert(app_fs_stream_end() == -1);
+    app_fs_stream_abort();   /* no-op */
 
     printf("APP API TEST: ALL OK\n");
     return 0;

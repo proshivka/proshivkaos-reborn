@@ -34,8 +34,8 @@ int app_main_args(int argc, char **argv) {
 
 - **Консоль**: `app_print`, `app_putc`, `app_getc`, `app_getc_nb`, `app_clear`, `app_goto`, `app_set_color`, `app_reset_color` (`POS_COLOR_*`, `POS_KEY_*`).
 - **Память**: `app_alloc`, `app_free`, `app_mem_used`, `app_mem_total`.
-- **Время**: `app_time_ms`, `app_time_us`, `app_uptime_s` (секунды с запуска системы, как команда `uptime`; для ядра без поля `uptime_s` в `pos_api_t` — запасной путь `app_time_ms() / 1000`), `app_sleep_ms`, `app_rtc`.
-- **Файловая система (RamFS)**: `app_fs_exists`, `app_fs_is_dir`, `app_fs_size`, `app_fs_read`, `app_fs_write`, `app_fs_touch`, `app_fs_mkdir`, `app_fs_list` (`pos_dirent_t`), `app_fs_space`.
+- **Время**: `app_time_ms`, `app_time_us`, `app_uptime_s` (секунды с запуска системы, как команда `uptime`; для ядра без поля `uptime_s` в `pos_api_t` — запасной путь `app_time_ms() / 1000`), `app_sleep_ms`, `app_rtc`. Пример программы: `repo/uptime.c` (`cc -r uptime.c`, режим `-w` — пять замеров с интервалом в секунду).
+- **Файловая система (RamFS)**: `app_fs_exists`, `app_fs_is_dir`, `app_fs_size`, `app_fs_read`, `app_fs_write`, `app_fs_touch`, `app_fs_mkdir`, `app_fs_list` (`pos_dirent_t`), `app_fs_space`, `app_fs_rm`, `app_fs_rename`, `app_fs_stream_begin`, `app_fs_stream_write`, `app_fs_stream_end`, `app_fs_stream_abort` (потоковая запись большого файла без буфера на весь файл; один открытый поток на систему).
 - **Система**: `app_api_version`, `app_yield`, `app_os_version`, `app_arch_name`, `app_cpu_name`, `app_board_name`.
 - **Графика и ввод** (доступны в профилях `gui` и `touch`, в `text` `app_gfx_available()` возвращает `0`): `app_gfx_available`, `app_gfx_width`, `app_gfx_height`, `app_gfx_clear`, `app_gfx_put_pixel`, `app_gfx_fill_rect`, `app_gfx_draw_rect`, `app_gfx_draw_string`, `app_gfx_present`, `app_input_poll` (`pos_input_event_t`, `POS_EV_*`).
 

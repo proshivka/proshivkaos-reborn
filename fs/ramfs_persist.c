@@ -81,6 +81,7 @@ static uint32_t g_nfree  = 0;               /* из них свободных   
 static uint8_t  g_bm[MAX_POOL / 8];         /* занятость кластеров (1 = занят) */
 static uint32_t g_map[RAMFS_MAX_ENTRIES][MAX_CLUSTERS]; /* карта актуальной копии */
 static uint16_t g_ncl[RAMFS_MAX_ENTRIES];   /* длина этой карты                */
+static uint32_t g_tcrc[RAMFS_MAX_ENTRIES];  /* CRC хвоста актуальной копии     */
 static uint8_t  g_chunk[4096];              /* буфер проверки хвоста           */
 static int      g_state  = RAMFS_PERSIST_NONE;
 static unsigned g_errors = 0;
@@ -319,6 +320,7 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
     g_seq[idx] = 0;
     g_cur[idx] = 1;          /* следующая запись пойдёт в копию 0 */
     g_ncl[idx] = 0;
+    g_tcrc[idx] = 0;
     e->used = 0;
 
     for (unsigned t = 0; t < 2; t++) {
@@ -335,6 +337,7 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
             g_seq[idx] = h[c].seq;
             g_cur[idx] = (uint8_t)c;
             g_ncl[idx] = 0;
+            g_tcrc[idx] = 0;
             return;
         }
 
@@ -346,6 +349,7 @@ static void load_slot(size_t idx, ramfs_file_t *e) {
         g_seq[idx] = h[c].seq;
         g_cur[idx] = (uint8_t)c;
         g_ncl[idx] = (uint16_t)h[c].ncl;
+        g_tcrc[idx] = h[c].tcrc;
         for (uint32_t k = 0; k < h[c].ncl; k++) g_map[idx][k] = h[c].map[k];
         return;
     }
@@ -386,7 +390,7 @@ int ramfs_persist_attach(ramfs_file_t *tbl, size_t n) {
     g_nfree  = 0;
     g_state  = RAMFS_PERSIST_NONE;
     for (size_t i = 0; i < sizeof g_bm; i++) g_bm[i] = 0;
-    for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) g_ncl[i] = 0;
+    for (size_t i = 0; i < RAMFS_MAX_ENTRIES; i++) { g_ncl[i] = 0; g_tcrc[i] = 0; }
     if (n != RAMFS_MAX_ENTRIES) return 0;
 
     if (!hal_blk_init()) return 0;
@@ -432,9 +436,10 @@ int ramfs_persist_attach(ramfs_file_t *tbl, size_t n) {
 
 /* Коммит: записывает заголовок новой копии слота и, когда он лёг, переключает
  * слот на неё. map/ncl — карта хвоста этой копии (кластеры уже заняты и
- * записаны). Старые кластеры файла освобождаются ПОСЛЕ коммита. 0 — успех. */
+ * записаны). При release_old старые кластеры файла освобождаются ПОСЛЕ
+ * коммита; rename передаёт 0, потому что карта остаётся прежней. 0 — успех. */
 static int commit(size_t idx, const ramfs_file_t *e, uint32_t size, const uint8_t *win,
-                  const uint32_t *map, uint32_t ncl, uint32_t tcrc) {
+                  const uint32_t *map, uint32_t ncl, uint32_t tcrc, int release_old) {
     unsigned copy = (unsigned)(g_cur[idx] ^ 1u);
     uint64_t lba  = slot_lba(idx, copy);
     uint32_t seq  = g_seq[idx] + 1;
@@ -459,9 +464,10 @@ static int commit(size_t idx, const ramfs_file_t *e, uint32_t size, const uint8_
     if (hal_blk_flush() != 0) { g_errors++; return -1; }
 
     /* Коммит прошёл: старые кластеры свободны, карта и номер копии новые. */
-    release_clusters(g_map[idx], g_ncl[idx]);
+    if (release_old) release_clusters(g_map[idx], g_ncl[idx]);
     for (uint32_t k = 0; k < ncl; k++) g_map[idx][k] = map[k];
     g_ncl[idx] = (uint16_t)ncl;
+    g_tcrc[idx] = tcrc;
     g_cur[idx] = (uint8_t)copy;
     g_seq[idx] = seq;
     return 0;
@@ -482,10 +488,28 @@ void ramfs_persist_save(const ramfs_file_t *tbl, size_t idx) {
     if (hal_blk_flush() != 0 && nsec) { g_errors++; return; }
 
     /* 2. Заголовок — коммит (заодно освобождает хвост, если файл усох). */
-    commit(idx, e, size, e->data, NULL, 0, 0);
+    commit(idx, e, size, e->data, NULL, 0, 0, 1);
 }
 
 int ramfs_persist_big_ok(void) { return g_active && g_big; }
+
+/* Переименование большого файла: коммитим новую копию заголовка с тем же
+ * размером, картой и CRC хвоста, но новым путём. Кластеры не трогаем, но
+ * inline-окно в неактивную копию переписываем — CRC слота покрывает и его. */
+int ramfs_persist_rename(ramfs_file_t *tbl, size_t idx) {
+    if (!g_active || idx >= RAMFS_MAX_ENTRIES) return -1;
+    const ramfs_file_t *e = &tbl[idx];
+    if (!e->used || e->is_dir || e->size <= RAMFS_MAX_FILE_SIZE) return -1;
+    unsigned copy = (unsigned)(g_cur[idx] ^ 1u);
+    if (hal_blk_write(slot_lba(idx, copy) + HEADER_SECTORS,
+                      DATA_SECTORS, e->data) != 0) {
+        g_errors++;
+        return -1;
+    }
+    if (hal_blk_flush() != 0) { g_errors++; return -1; }
+    return commit(idx, e, (uint32_t)e->size, e->data, g_map[idx],
+                  g_ncl[idx], g_tcrc[idx], 0);
+}
 
 /* Пишет хвост по кластерам (последний кластер добивается нулями до сектора). */
 static int write_tail(const uint32_t *map, uint32_t ncl, const uint8_t *p, uint32_t len) {
@@ -531,7 +555,7 @@ int ramfs_persist_write_big(ramfs_file_t *tbl, size_t idx, const uint8_t *data, 
         release_clusters(nm, ncl);
         return -1;
     }
-    if (commit(idx, e, size, data, nm, ncl, tcrc) != 0) {
+    if (commit(idx, e, size, data, nm, ncl, tcrc, 1) != 0) {
         /* Кластеры НЕ освобождаем: заголовок мог всё же лечь на диск (упал
            только flush), и тогда на них ссылается актуальная копия. Отдать их
            другому файлу значило бы тихо испортить этот. Они просто остаются
@@ -643,7 +667,7 @@ int ramfs_persist_rewrite(ramfs_file_t *tbl, size_t idx,
         release_clusters(nm, ncl);
         return -1;
     }
-    if (commit(idx, e, size, new_window, ncl ? nm : NULL, ncl, tcrc) != 0)
+    if (commit(idx, e, size, new_window, ncl ? nm : NULL, ncl, tcrc, 1) != 0)
         return -1; /* после неясного commit новые кластеры не освобождаем */
 
     for (size_t i = 0; i < RAMFS_MAX_FILE_SIZE; i++) e->data[i] = new_window[i];
@@ -769,7 +793,7 @@ int ramfs_persist_stream_end(ramfs_file_t *tbl, size_t idx) {
     uint32_t tcrc = g_st_ncl ? ~g_st_tcrc : 0;
     g_st_commit_tried = 1;
     if (commit(idx, e, g_st_size, e->data, g_st_ncl ? g_st_map : NULL,
-               g_st_ncl, tcrc) != 0) {
+               g_st_ncl, tcrc, 1) != 0) {
         /* Заголовок мог всё же лечь на диск — кластеры не освобождаем. */
         g_st_active = 0;
         return -1;

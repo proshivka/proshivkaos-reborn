@@ -962,6 +962,18 @@ static void cmd_elf(int argc, char *argv[]) {
     }
 }
 
+static int resolve_bin_elf(const char *name, char *out, size_t max) {
+    size_t n = 0;
+    const char *parts[3] = { "/bin/", name, ".elf" };
+    for (int p = 0; p < 3; p++)
+        for (size_t i = 0; parts[p][i]; i++) {
+            if (n + 1 >= max) return 0;
+            out[n++] = parts[p][i];
+        }
+    out[n] = '\0';
+    return ramfs_lookup(out) != 0;
+}
+
 static int rx_hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -1149,6 +1161,7 @@ static const char *const COMMANDS[] = {
     "apps", "cc", "c++", "cxx", "g++", "pkg", "rx", "run", "sh", "cmake", "ninja", "help",
     "clear", "echo", "zip", "unzip",
     "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
+    "wifiprobe", "wifiprepare", "wifistart", "wifirx", "wifichan"
 };
 
 typedef struct {
@@ -1294,7 +1307,17 @@ static int exec_shell_cmd(int argc, char *argv[]) {
         } else {
             char pbin_path[RAMFS_MAX_PATH_LEN];
             path_resolve(argv[0], pbin_path, sizeof(pbin_path));
-            if (poscc_is_pbin(pbin_path) || resolve_bin_pbin(argv[0], pbin_path, sizeof(pbin_path))) {
+            char elf_path[RAMFS_MAX_PATH_LEN];
+            if (resolve_bin_elf(argv[0], elf_path, sizeof(elf_path))) {
+                char *elf_argv[CMD_MAX_ARGS];
+                int n = 0;
+                elf_argv[n++] = "elf";
+                elf_argv[n++] = "run";
+                elf_argv[n++] = elf_path;
+                for (int i = 1; i < argc && n < CMD_MAX_ARGS; i++)
+                    elf_argv[n++] = argv[i];
+                cmd_elf(n, elf_argv);
+            } else if (poscc_is_pbin(pbin_path) || resolve_bin_pbin(argv[0], pbin_path, sizeof(pbin_path))) {
                 poscc_exec_file(pbin_path, argc, argv);
             } else if (sh_is_script_file(pbin_path)) {
                 return sh_run_file(&g_shell_sh, pbin_path, argc, (const char **)argv);

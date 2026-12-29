@@ -37,16 +37,23 @@ static void draw_hill_layer(int screen_w, int screen_h,
         int x_pct = x * 100 / screen_w;
         int h_pct = interpolate_height(pts, n, x_pct);
         int y_top = screen_h - (h_pct * screen_h / 100);
-        for (int y = y_top; y < screen_h; y++)
-            hal_gfx_put_pixel(x, y, color);
+        if (y_top < 0) y_top = 0;
+        if (y_top < screen_h)
+            hal_gfx_fill_rect(x, y_top, 1, screen_h - y_top, color);
     }
 }
 
 static void draw_filled_circle(int cx, int cy, int r, uint8_t color) {
-    for (int y = -r; y <= r; y++)
-        for (int x = -r; x <= r; x++)
-            if (x * x + y * y <= r * r)
-                hal_gfx_put_pixel(cx + x, cy + y, color);
+    /* Строка за строкой от центра: для каждой |y| — самая правая x с
+     * x*x + y*y <= r*r. Множество пикселей то же, что у перебора по квадрату,
+     * но без r*r вызовов put_pixel. */
+    int x = r;
+    for (int y = 0; y <= r; y++) {
+        while (x > 0 && x * x + y * y > r * r) x--;
+        hal_gfx_fill_rect(cx - x, cy + y, 2 * x + 1, 1, color);
+        if (y > 0)
+            hal_gfx_fill_rect(cx - x, cy - y, 2 * x + 1, 1, color);
+    }
 }
 
 static void draw_cloud(int cx, int cy, int r) {
@@ -64,13 +71,11 @@ static void draw_procedural_fallback(int screen_w, int screen_h) {
         uint8_t color = (y < band1) ? GFX_SKY_DEEP
                        : (y < band2) ? GFX_SKY_MID
                                      : GFX_SKY_HORIZON;
-        for (int x = 0; x < screen_w; x++)
-            hal_gfx_put_pixel(x, y, color);
+        hal_gfx_fill_rect(0, y, screen_w, 1, color);
     }
 
-    for (int y = horizon_y; y < screen_h; y++)
-        for (int x = 0; x < screen_w; x++)
-            hal_gfx_put_pixel(x, y, GFX_HILL_MID);
+    if (horizon_y < screen_h)
+        hal_gfx_fill_rect(0, horizon_y, screen_w, screen_h - horizon_y, GFX_HILL_MID);
 
     int sun_r = (screen_w < screen_h ? screen_w : screen_h) * 5 / 100;
     if (sun_r < 4) sun_r = 4;
@@ -188,9 +193,9 @@ void gui_theme_sync_palette(int theme) {
     }
 }
 
-#define WIN11_CACHE_MAX_W 800
-#define WIN11_CACHE_MAX_H 600
-static uint32_t win11_wp_cache[WIN11_CACHE_MAX_W * WIN11_CACHE_MAX_H];
+/* Кэш на любое поддерживаемое разрешение: раньше он был только на 800x600, и на
+ * больших экранах цвет КАЖДОГО пикселя считался заново в каждом кадре. */
+static uint32_t win11_wp_cache[GFXFB_MAX_PIXELS];
 static int win11_cache_w = -1, win11_cache_h = -1, win11_cache_dark = -1;
 
 static uint32_t rgb_lerp(uint32_t a, uint32_t b, int t, int n) {
@@ -310,7 +315,7 @@ static uint32_t eval_win11_pixel(int x, int y, int w, int h, int dark) {
 }
 
 static void draw_win11_bloom(int screen_w, int screen_h, int dark) {
-    if (screen_w <= WIN11_CACHE_MAX_W && screen_h <= WIN11_CACHE_MAX_H) {
+    if ((long)screen_w * screen_h <= GFXFB_MAX_PIXELS) {
         if (win11_cache_w != screen_w || win11_cache_h != screen_h || win11_cache_dark != dark) {
             for (int y = 0; y < screen_h; y++) {
                 uint32_t *row = &win11_wp_cache[(long)y * screen_w];

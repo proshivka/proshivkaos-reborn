@@ -59,8 +59,10 @@ int  ramfs_rm(const char *path);
 /* Принудительно удалить файл или директорию вместе с содержимым (не "/").
  * Отсутствующий путь считается успехом (0). */
 int  ramfs_rm_force(const char *path);
-/* Переименовать/переместить файл или пустую директорию. 0 = ok; -1 — ошибка;
- * -2 — большой файл (> RAMFS_MAX_FILE_SIZE). */
+/* Переименовать/переместить файл или пустую директорию. Существующий файл
+ * назначения заменяется (как POSIX rename), каталоги не заменяются.
+ * Большие файлы поддерживаются: меняется только заголовок слота.
+ * 0 = ok; -1 — ошибка. */
 int  ramfs_rename(const char *old_path, const char *new_path);
 /* Заменить содержимое файла целиком. 0 = ok; -1 — нет такого файла или это
  * директория; -2 — файл не поместился (больше окна, а диска нет/мало места,
@@ -129,6 +131,7 @@ int  ramfs_persist_stream_begin(ramfs_file_t *tbl, size_t idx);
 int  ramfs_persist_stream_write(ramfs_file_t *tbl, const uint8_t *data, size_t len);
 int  ramfs_persist_stream_end(ramfs_file_t *tbl, size_t idx);
 void ramfs_persist_stream_abort(void);
+int  ramfs_persist_rename(ramfs_file_t *tbl, size_t idx);
 int  ramfs_persist_rewrite(ramfs_file_t *tbl, size_t idx, size_t write_off, const void *write_buf, size_t write_len, size_t new_size);
 int  ramfs_persist_read_tail(size_t idx, size_t off, void *buf, size_t len);   /* off — от конца окна */
 void ramfs_persist_space(uint32_t *free_bytes, uint32_t *total_bytes);

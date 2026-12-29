@@ -15,6 +15,8 @@
 #include "ramfs.h"
 #include "entropy.h"
 #include "netcmd.h"
+#include "hal_wifi_probe.h"
+#include "hal_time.h"
 
 /* ---------------- строка-сборщик ---------------- */
 
@@ -30,6 +32,13 @@ static void sb_dec(sb_t *s, unsigned v) {
     do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (n && s->n < sizeof s->b - 1) s->b[s->n++] = t[--n];
     s->b[s->n] = '\0';
+}
+static void sb_hex(sb_t *s, uint32_t v, int digits) {
+    static const char hx[] = "0123456789abcdef";
+    char t[9];
+    for (int i = 0; i < digits; i++) t[i] = hx[(v >> (4 * (digits - 1 - i))) & 0xF];
+    t[digits] = '\0';
+    sb_str(s, t);
 }
 static void sb_ip(sb_t *s, const uint8_t *ip) {
     for (int i = 0; i < 4; i++) { if (i) sb_str(s, "."); sb_dec(s, ip[i]); }
@@ -650,10 +659,306 @@ static void cmd_ssh(const net_out_t *o, int argc, char *argv[]) {
     }
 }
 
+/* ---------------- wifiprobe: обнаружение RTL8821CE ---------------- */
+
+/* В сборках без драйвера (x86, arm64) — заглушка; в x86_64 её заменяет
+ * arch/x86_64/rtw8821ce.c. */
+__attribute__((weak)) int hal_wifi_probe(hal_wifi_probe_t *out) {
+    (void)out;
+    return -1;
+}
+
+__attribute__((weak)) int hal_wifi_prepare(hal_wifi_init_t *out) {
+    (void)out;
+    return -1;
+}
+
+__attribute__((weak)) int hal_wifi_set_channel(unsigned channel, hal_wifi_channel_t *out) {
+    (void)channel; (void)out;
+    return -4;
+}
+__attribute__((weak)) unsigned hal_wifi_current_channel(void) { return 0; }
+__attribute__((weak)) int hal_wifi_rx_poll(hal_wifi_rx_handler_t handler, void *ctx, unsigned limit) {
+    (void)handler; (void)ctx; (void)limit;
+    return -3;
+}
+__attribute__((weak)) void hal_wifi_rx_stats(hal_wifi_rx_stats_t *out) {
+    if (out) *out = (hal_wifi_rx_stats_t){0};
+}
+__attribute__((weak)) int hal_wifi_start(hal_wifi_start_status_t *out) {
+    (void)out;
+    return -1;
+}
+
+static void cmd_wifiprobe(const net_out_t *o) {
+    hal_wifi_probe_t p;
+    if (hal_wifi_probe(&p) != 0) { fail(o, "wifiprobe: not supported on this architecture"); return; }
+    sb_t s;
+    if (!p.found) { fail(o, "wifiprobe: no RTL8821CE (10ec:c821 / 10ec:b821) on the PCI bus"); return; }
+
+    sb_init(&s); sb_str(&s, "RTL8821CE 10ec:"); sb_hex(&s, p.device_id, 4);
+    sb_str(&s, " at pci "); sb_hex(&s, p.bus, 2); sb_str(&s, ":"); sb_hex(&s, p.dev, 2);
+    sb_str(&s, "."); sb_dec(&s, p.func); say(o, &s);
+
+    sb_init(&s); sb_str(&s, "pci cmd 0x"); sb_hex(&s, p.pci_cmd, 4);
+    if (p.mem_enabled_by_us) sb_str(&s, " (memory space enabled by us)");
+    say(o, &s);
+
+    sb_init(&s); sb_str(&s, "power  : ");
+    if (p.pm_state < 0) sb_str(&s, "no PM capability");
+    else { sb_str(&s, "D"); sb_dec(&s, (unsigned)p.pm_state); if (p.pm_state == 3) sb_str(&s, "hot"); }
+    say(o, &s);
+
+    if (!p.bar_is_mem || p.bar2 == 0) { fail(o, "BAR2 is not a memory BAR (or not assigned)"); return; }
+    sb_init(&s); sb_str(&s, "BAR2   : 0x"); sb_hex(&s, (uint32_t)(p.bar2 >> 32), 8);
+    sb_hex(&s, (uint32_t)p.bar2, 8); say(o, &s);
+    if (!p.mapped) { fail(o, "BAR2 mapping failed"); return; }
+
+    sb_init(&s); sb_str(&s, "SYS_CFG1: 0x"); sb_hex(&s, p.sys_cfg1, 8); say(o, &s);
+    if (!p.regs_ok) {
+        fail(o, "chip does not respond (power state / ASPM?)");
+        return;
+    }
+    sb_init(&s); sb_str(&s, "chip   : cut ");
+    { char c[2] = { p.cut < 7 ? (char)('A' + p.cut) : '?', 0 }; sb_str(&s, c); }
+    sb_str(&s, ", vendor "); sb_dec(&s, p.vendor);
+    sb_str(&s, p.mp_chip ? ", MP" : ", test chip");
+    sb_str(&s, p.rf_2t2r ? ", 2T2R" : ", 1T1R");
+    if (p.ldo) sb_str(&s, ", LDO");
+    say(o, &s);
+}
+
+static void cmd_wifiprepare(const net_out_t *o) {
+    hal_wifi_init_t st;
+    int rc = hal_wifi_prepare(&st);
+    if (rc != 0) {
+        sb_t e; sb_init(&e); sb_str(&e, "wifiprepare: initialization failed (code ");
+        sb_dec(&e, (unsigned)(-rc)); sb_str(&e, ")"); fail(o, e.b); return;
+    }
+    info(o, "RTL8821CE: PCI D0, memory decode and bus mastering enabled");
+    info(o, "eFuse: physical 512-byte map read and logical map decoded");
+    if (st.mac_valid) {
+        static const char hex[] = "0123456789abcdef";
+        char line[] = "MAC: 00:00:00:00:00:00";
+        for (unsigned i = 0; i < 6; i++) {
+            line[5 + i * 3] = hex[st.mac[i] >> 4];
+            line[6 + i * 3] = hex[st.mac[i] & 15];
+        }
+        info(o, line);
+    } else fail(o, "eFuse MAC address is blank/invalid; check eFuse decoding");
+    info(o, "RF/firmware/DMA queues are not started by this command");
+}
+
+static void cmd_wifistart(const net_out_t *o) {
+    hal_wifi_start_status_t st;
+    int rc = hal_wifi_start(&st);
+    if (rc != 0) {
+        sb_t e; sb_init(&e); sb_str(&e, "wifistart: failed at stage ");
+        sb_dec(&e, (unsigned)st.failed_stage); sb_str(&e, " (code ");
+        sb_dec(&e, (unsigned)(-rc)); sb_str(&e, ")"); fail(o, e.b);
+        if (st.failed_stage == 4) {
+            static const char *const steps[] = { "none", "send firmware page (BCN_VALID wait)",
+                "DDMA copy", "section checksum", "MCU checksum flags", "firmware ready wait",
+                "firmware image info" };
+            static const char *const secs[] = { "DMEM", "IMEM", "EMEM" };
+            sb_t f; sb_init(&f);
+            sb_str(&f, "FW: step '");
+            sb_str(&f, st.fw_fail_step < 7 ? steps[st.fw_fail_step] : "?");
+            sb_str(&f, "' failed (sub -"); sb_dec(&f, (unsigned)(-(int)st.fw_fail_sub));
+            sb_str(&f, ") in "); sb_str(&f, st.fw_fail_section < 3 ? secs[st.fw_fail_section] : "?");
+            sb_str(&f, " at offset "); sb_dec(&f, st.fw_fail_offset);
+            fail(o, f.b);
+            sb_init(&f); sb_str(&f, "FW regs: FIFOPAGE_CTRL_2 0x"); sb_hex(&f, st.fw_reg_fifopage2, 4);
+            sb_str(&f, "  DDMA_CH0CTRL 0x"); sb_hex(&f, st.fw_reg_ddma, 8); say(o, &f);
+            sb_init(&f); sb_str(&f, "FW regs: MCUFW_CTRL 0x"); sb_hex(&f, st.fw_reg_mcufw, 8);
+            sb_str(&f, "  FW_DBG7 0x"); sb_hex(&f, st.fw_reg_dbg7, 8); say(o, &f);
+            sb_init(&f); sb_str(&f, "FW regs: TXBD_BCN_WORK 0x"); sb_hex(&f, st.fw_reg_bcn_work, 2);
+            sb_str(&f, "  BCN BD psb_len 0x"); sb_hex(&f, st.fw_bd_psb_len, 4); say(o, &f);
+        }
+        if (st.failed_stage == 6) {
+            const char *why =
+                st.mac_error == -1 ? "TX FIFO page layout does not add up" :
+                st.mac_error == -2 ? "AUTO_LLT did not finish (TX page table init)" :
+                st.mac_error == -3 ? "H2C queue is not empty" : "unknown MAC init error";
+            sb_t d; sb_init(&d); sb_str(&d, "MAC: "); sb_str(&d, why); fail(o, d.b);
+            sb_init(&d); sb_str(&d, "MAC regs: CR 0x"); sb_hex(&d, st.mac_reg_cr, 4);
+            sb_str(&d, "  AUTO_LLT 0x"); sb_hex(&d, st.mac_reg_llt, 8); say(o, &d);
+        }
+        if (st.failed_stage == 7) {
+            const char *why =
+                st.phy_error == HAL_WIFI_PHY_E_NOEFUSE ? "logical eFuse was not decoded" :
+                st.phy_error == HAL_WIFI_PHY_E_RFE     ? "RFE option in eFuse is not supported (only 0, 2, 4, 6)" :
+                st.phy_error == HAL_WIFI_PHY_E_RFTYPE  ? "chip is not 1T1R: PHY tables cover one RF path only" :
+                st.phy_error == HAL_WIFI_PHY_E_NORESP  ? "BB/RF registers do not respond after power-up" :
+                                                         "unknown PHY error";
+            sb_t d; sb_init(&d); sb_str(&d, "PHY: "); sb_str(&d, why); fail(o, d.b);
+            sb_init(&d); sb_str(&d, "PHY: cut "); sb_dec(&d, st.phy_cut);
+            sb_str(&d, ", pkg "); sb_dec(&d, st.phy_pkg);
+            sb_str(&d, ", RFE byte 0x"); sb_hex(&d, st.phy_rfe_full, 2); say(o, &d);
+        }
+        return;
+    }
+    info(o, st.card_active ? "RTL8821C PCIe card power sequence: ACTIVE" : "RTL8821C card power sequence not confirmed");
+    info(o, st.firmware_downloaded ? "RTL8821C firmware sections transferred" : "RTL8821C firmware not transferred");
+    info(o, st.firmware_ready ? "RTL8821C MCU reports firmware ready" : "RTL8821C MCU not ready");
+    info(o, st.dma_rings_ready ? "PCIe TX/RX descriptor ring bases programmed; data path remains gated" : "PCIe DMA rings unavailable");
+    if (st.msi_ready) {
+        info(o, "PCIe MSI configured (firmware events only)");
+    } else {
+        sb_t m; sb_init(&m);
+        sb_str(&m, "PCIe MSI not enabled, card interrupts stay masked (");
+        sb_str(&m, st.msi_error == -1 ? "kernel has no APIC/MSI support yet" :
+                   st.msi_error == -2 ? "card has no PCI capability list" :
+                   st.msi_error == -3 ? "card has no MSI capability" : "unknown reason");
+        sb_str(&m, ")");
+        info(o, m.b);
+    }
+    if (st.phy_tables_ready) {
+        sb_t p; sb_init(&p);
+        sb_str(&p, "PHY: BB/RF domain powered, MAC/BB/AGC/RF tables loaded (");
+        sb_dec(&p, st.phy_cfg_count); sb_str(&p, " writes)");
+        info(o, p.b);
+        sb_init(&p); sb_str(&p, "PHY: cut "); sb_dec(&p, st.phy_cut);
+        sb_str(&p, ", pkg "); sb_dec(&p, st.phy_pkg);
+        sb_str(&p, ", RFE byte 0x"); sb_hex(&p, st.phy_rfe_full, 2);
+        sb_str(&p, ", crystal cap "); sb_dec(&p, st.phy_crystal_cap);
+        info(o, p.b);
+    } else {
+        fail(o, "PHY/RF initialization did not complete");
+    }
+    if (st.mac_domain_ready) {
+        sb_t m; sb_init(&m);
+        sb_str(&m, "MAC: TX/RX DMA enabled, TX FIFO reserved from page "); sb_dec(&m, st.mac_rsvd_boundary);
+        sb_str(&m, ", public queue "); sb_dec(&m, st.mac_pubq_pages); sb_str(&m, " pages, H2C queue page ");
+        sb_dec(&m, st.mac_h2cq_addr);
+        info(o, m.b);
+        sb_init(&m); sb_str(&m, "MAC regs: CR 0x"); sb_hex(&m, st.mac_reg_cr, 4);
+        sb_str(&m, "  TXDMA_PQ_MAP 0x"); sb_hex(&m, st.mac_reg_txdma_map, 4);
+        sb_str(&m, "  RCR 0x"); sb_hex(&m, st.mac_reg_rcr, 8);
+        info(o, m.b);
+    } else {
+        fail(o, "MAC initialization did not complete");
+    }
+    if (st.rx_path_ready)
+        info(o, "RX ring polling ready: select a channel with wifichan, then run wifirx");
+    else
+        fail(o, "RX ring polling is not available");
+    info(o, "scanning needs the antenna path (coex) and 802.11 frame parsing (not ported yet)");
+}
+
+/* ---------------- wifirx: опрос кольца приёма ---------------- */
+
+typedef struct { const net_out_t *o; unsigned shown; } rx_dump_t;
+
+static void rx_dump_frame(const hal_wifi_rx_frame_t *f, void *ctx) {
+    rx_dump_t *d = (rx_dump_t *)ctx;
+    if (d->shown >= 10) return;
+    d->shown++;
+    sb_t s; sb_init(&s);
+    if (f->is_c2h) {
+        sb_str(&s, "C2H len "); sb_dec(&s, f->len);
+        if (f->len) { sb_str(&s, " id 0x"); sb_hex(&s, f->data[0], 2); }
+    } else {
+        sb_str(&s, "frame len "); sb_dec(&s, f->len);
+        sb_str(&s, " rate "); sb_dec(&s, f->rate);
+        if (f->has_signal) {
+            sb_str(&s, " signal ");
+            if (f->signal_dbm < 0) { sb_str(&s, "-"); sb_dec(&s, (unsigned)(-(int)f->signal_dbm)); }
+            else sb_dec(&s, (unsigned)f->signal_dbm);
+            sb_str(&s, " dBm");
+        }
+        if (f->len >= 2) {
+            unsigned fc = (unsigned)f->data[0] | ((unsigned)f->data[1] << 8);
+            static const char *const types[] = { "mgmt", "ctrl", "data", "ext" };
+            sb_str(&s, " fc 0x"); sb_hex(&s, fc, 4);
+            sb_str(&s, " ("); sb_str(&s, types[(fc >> 2) & 3u]);
+            sb_str(&s, " subtype "); sb_dec(&s, (fc >> 4) & 0xFu); sb_str(&s, ")");
+        }
+        if (f->crc_err) sb_str(&s, " CRC-ERR");
+    }
+    say(d->o, &s);
+}
+
+static void cmd_wifirx(const net_out_t *o, int argc, char *argv[]) {
+    unsigned secs = 2;
+    if (argc >= 2) {
+        secs = 0;
+        for (const char *p = argv[1]; *p; p++) {
+            if (*p < '0' || *p > '9') { fail(o, "usage: wifirx [seconds 1..30]"); return; }
+            secs = secs * 10 + (unsigned)(*p - '0');
+            if (secs > 1000) break;
+        }
+        if (secs < 1 || secs > 30) { fail(o, "usage: wifirx [seconds 1..30]"); return; }
+    }
+
+    rx_dump_t d = { o, 0 };
+    const uint64_t end = hal_time_ms() + (uint64_t)secs * 1000u;
+    int polled = 0;
+    do {
+        int n = hal_wifi_rx_poll(rx_dump_frame, &d, 16);
+        if (n == -3) { fail(o, "wifirx: not supported on this architecture"); return; }
+        if (n == -1) { fail(o, "wifirx: RX path is not ready (run wifistart first)"); return; }
+        if (n == -2) { fail(o, "wifirx: card does not respond (RX ring index out of range)"); return; }
+        polled++;
+        if (n == 0) hal_time_delay_ms(1);
+    } while (hal_time_ms() < end);
+
+    hal_wifi_rx_stats_t st;
+    hal_wifi_rx_stats(&st);
+    sb_t s; sb_init(&s);
+    unsigned chan = hal_wifi_current_channel();
+    if (chan) { sb_str(&s, "channel "); sb_dec(&s, chan); }
+    else sb_str(&s, "channel not selected (use wifichan)");
+    say(o, &s);
+    sb_init(&s);
+    sb_str(&s, "RX ring: elements "); sb_dec(&s, st.elements); sb_str(&s, ", frames "); sb_dec(&s, st.frames);
+    sb_str(&s, ", C2H "); sb_dec(&s, st.c2h); sb_str(&s, ", CRC errors "); sb_dec(&s, st.crc_err);
+    say(o, &s);
+    sb_init(&s);
+    sb_str(&s, "RX ring: invalid "); sb_dec(&s, st.invalid); sb_str(&s, ", oversized "); sb_dec(&s, st.oversized);
+    sb_str(&s, ", tag errors "); sb_dec(&s, st.tag_errors); sb_str(&s, ", bad index "); sb_dec(&s, st.bad_hw_index);
+    say(o, &s);
+    sb_init(&s);
+    sb_str(&s, "RX ring: read index "); sb_dec(&s, st.rp); sb_str(&s, ", hardware index "); sb_dec(&s, st.hw_idx);
+    sb_str(&s, ", next tag "); sb_dec(&s, st.tag); sb_str(&s, ", polls "); sb_dec(&s, (unsigned)polled);
+    say(o, &s);
+}
+
+/* ---------------- wifichan: выбор канала ---------------- */
+
+static void cmd_wifichan(const net_out_t *o, int argc, char *argv[]) {
+    unsigned ch = 0;
+    if (argc >= 2) {
+        for (const char *p = argv[1]; *p; p++) {
+            if (*p < '0' || *p > '9' || ch > 1000) { ch = 0; break; }
+            ch = ch * 10 + (unsigned)(*p - '0');
+        }
+    }
+    if (ch == 0) { fail(o, "usage: wifichan <1..14, 36..64, 100..144, 149..177>"); return; }
+
+    hal_wifi_channel_t c;
+    int rc = hal_wifi_set_channel(ch, &c);
+    if (rc == -4) { fail(o, "wifichan: not supported on this architecture"); return; }
+    if (rc == -1) { fail(o, "wifichan: radio is not ready (run wifistart first)"); return; }
+    if (rc == -2) { fail(o, "wifichan: invalid channel"); return; }
+    if (rc != 0)  { fail(o, "wifichan: card does not respond"); return; }
+
+    sb_t s; sb_init(&s);
+    sb_str(&s, "channel "); sb_dec(&s, c.channel); sb_str(&s, c.band5 ? " (5 GHz)" : " (2.4 GHz)");
+    sb_str(&s, ", 20 MHz: radio reports channel "); sb_dec(&s, c.rf18 & 0xFFu);
+    say(o, &s);
+    sb_init(&s); sb_str(&s, "RF18 0x"); sb_hex(&s, c.rf18, 5); sb_str(&s, "  RXPSEL 0x"); sb_hex(&s, c.rxpsel, 8);
+    sb_str(&s, "  RFECTL 0x"); sb_hex(&s, c.rfectl, 8); say(o, &s);
+    sb_init(&s); sb_str(&s, "CLKTRK 0x"); sb_hex(&s, c.clktrk, 8); sb_str(&s, "  CCK_CHECK 0x"); sb_hex(&s, c.cck_check, 2);
+    say(o, &s);
+    if ((c.rf18 & 0xFFu) != c.channel) fail(o, "wifichan: the radio did not accept the channel");
+}
+
 /* ---------------- таблица и вход ---------------- */
 
 static const char *const NAMES[] = {
-    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh"
+    "ifconfig", "arping", "ping", "dhcp", "udpsend", "nslookup", "http", "https", "wget", "git", "ssh",
+    "wifiprobe", "wifiprepare", "wifistart", "wifirx", "wifichan"
 };
 
 size_t netcmd_count(void) { return sizeof NAMES / sizeof NAMES[0]; }
@@ -681,5 +986,10 @@ int netcmd_exec(const net_out_t *o, int argc, char *argv[]) {
     else if (str_eq(c, "wget"))     cmd_wget(o, argc, argv);
     else if (str_eq(c, "git"))      git_cmd(o, argc, argv);
     else if (str_eq(c, "ssh"))      cmd_ssh(o, argc, argv);
+    else if (str_eq(c, "wifiprobe")) cmd_wifiprobe(o);
+    else if (str_eq(c, "wifiprepare")) cmd_wifiprepare(o);
+    else if (str_eq(c, "wifistart")) cmd_wifistart(o);
+    else if (str_eq(c, "wifirx"))    cmd_wifirx(o, argc, argv);
+    else if (str_eq(c, "wifichan"))  cmd_wifichan(o, argc, argv);
     return 1;
 }

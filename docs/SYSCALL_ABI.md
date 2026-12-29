@@ -48,8 +48,8 @@ saved kernel caller stack and returns to the shell.
 | 72 | `rt_sigqueueinfo` | `pid, signo, siginfo*` |
 | 73 | `rt_tgsigqueueinfo` | `tgid, tid, signo, siginfo*` |
 
-Descriptors 0, 1 and 2 are console input/output; descriptors 3..18 are RamFS
-or pipe endpoints. Standard descriptors can be closed and `FD_CLOEXEC` on them
+Descriptors 0, 1 and 2 are console input/output; descriptors 3..18 can be
+RamFS files, pipe endpoints, or the single system-wide TCP stream descriptor. Standard descriptors can be closed and `FD_CLOEXEC` on them
 is applied by a successful `execve`. Regular-file descriptors created by
 `open` share a reference-counted open-file description after `dup`/`dup2`,
 including the current offset and status flags. `read`/`write` are capped at
@@ -332,3 +332,30 @@ it and `getcwd` copies it out; every other path-taking call resolves relative
 paths against it. `mkdirat` requires the parent to be an existing directory and
 returns `EEXIST` for an existing name. `renameat` renames files and empty
 directories. `readlinkat` is the dirfd form of `readlink`.
+
+
+### IPv4 TCP client calls (83–88)
+
+| Number | Name | Arguments |
+|---:|---|---|
+| 83 | `socket` | `domain, type, protocol` |
+| 84 | `connect` | `fd, pos_sockaddr_in*, address_length` |
+| 85 | `send` | `fd, buffer*, length, flags` |
+| 86 | `recv` | `fd, buffer*, length, flags` |
+| 87 | `shutdown` | `fd, how` |
+| 88 | `net_resolve` | `hostname*, ipv4[4]*` |
+
+Only `AF_INET` + `SOCK_STREAM` + `IPPROTO_TCP` are supported. The
+`pos_sockaddr_in.sin_port` field is host byte order (the TCP layer serializes
+it in network byte order); this structure and ABI are private to proshivkaOS,
+not Linux-compatible. The TCP implementation currently has one global control
+block, so only one independent stream can be open system-wide. There is no
+UDP socket API, IPv6, `listen`/`accept`, independent concurrent connections,
+or asynchronous/nonblocking connect. `send` is synchronous; nonblocking
+receive is supported through `POS_MSG_DONTWAIT` or `POS_SOCK_NONBLOCK`, while
+nonblocking `send` reports `EAGAIN`.
+
+The `net_resolve` call uses the configured DNS server and resolves IPv4 A
+records. The network interface and IPv4 configuration must already be active.
+See [USERLAND_NETWORK.md](USERLAND_NETWORK.md) for the `libnet` transport API
+and the security limitations of the current experimental TLS wrapper.

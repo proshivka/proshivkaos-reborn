@@ -82,7 +82,8 @@ static void draw_rounded_outline(int x, int y, int w, int h, uint8_t color, int 
 }
 
 void gui_draw_desktop(uint8_t bg_color) {
-    hal_gfx_clear(bg_color);
+    /* fill_rect, а не clear: clear игнорирует отсечение и портит выборочную перерисовку */
+    hal_gfx_fill_rect(0, 0, hal_gfx_width(), hal_gfx_height(), bg_color);
 }
 
 /* Единая геометрия кнопок заголовка (0 = close, 1 = max, 2 = min). */

@@ -16,7 +16,8 @@ void hal_thread_yield(void) {}
 const char *hal_arch_name(void) { return "HOST"; }
 const char *hal_cpu_name(void)  { return "HostCPU"; }
 const char *hal_board_name(void){ return "HostBoard"; }
-uint64_t hal_time_ms(void) { return 1000u; }
+static uint64_t g_fake_ms = 1000u;   /* подменяется тестами (см. repo/uptime.c) */
+uint64_t hal_time_ms(void) { return g_fake_ms; }
 uint64_t hal_time_us(void) { return 1000000u; }
 void hal_time_delay_ms(uint32_t ms) { (void)ms; }
 void hal_time_rtc(int *y, int *mo, int *d, int *h, int *mi, int *s) {
@@ -121,6 +122,68 @@ int main(void) {
     assert(ramfs_write("/uptime.cpp", src_up_cpp, strlen(src_up_cpp)) == 0);
     cap_reset();
     assert(poscxx_compile_and_run("/uptime.cpp", 0, NULL) == 9);
+
+    /* 2c. Пример repo/uptime.c: настоящий файл, чтобы пример не устарел. */
+    {
+        static char up_src[4096];
+        FILE *f = fopen("repo/uptime.c", "rb");
+        assert(f != NULL);
+        size_t up_len = fread(up_src, 1, sizeof(up_src) - 1, f);
+        fclose(f);
+        assert(up_len > 0 && up_len < sizeof(up_src) - 1);
+        assert(ramfs_touch("/uptime_demo.c") == 0);
+        assert(ramfs_write("/uptime_demo.c", up_src, up_len) == 0);
+
+        g_fake_ms = 83000u;                        /* 83 с = 00:01:23 */
+        cap_reset();
+        assert(poscc_compile_and_run("/uptime_demo.c", 0, NULL) == 0);
+        assert(strcmp(g_cap, "Uptime: 83 s (00:01:23)\n") == 0);
+
+        g_fake_ms = 3725000u;                      /* 1 ч 2 м 5 с */
+        cap_reset();
+        assert(poscc_compile_and_run("/uptime_demo.c", 0, NULL) == 0);
+        assert(strcmp(g_cap, "Uptime: 3725 s (01:02:05)\n") == 0);
+
+        g_fake_ms = 999u;                          /* меньше секунды -> 0 */
+        cap_reset();
+        assert(poscc_compile_and_run("/uptime_demo.c", 0, NULL) == 0);
+        assert(strcmp(g_cap, "Uptime: 0 s (00:00:00)\n") == 0);
+
+        g_fake_ms = 83000u;                        /* режим -w: 5 строк */
+        cap_reset();
+        char *argv_w[] = { "uptime", "-w" };
+        assert(poscc_compile_and_run("/uptime_demo.c", 2, argv_w) == 0);
+        int lines = 0;
+        for (const char *q = g_cap; (q = strstr(q, "Uptime: 83 s")) != NULL; q++) lines++;
+        assert(lines == 5);
+
+        g_fake_ms = 1000u;                         /* вернуть значение по умолчанию */
+    }
+
+    /* 2d. C++: app_uptime_s() + std::cout (в т.ч. uint64_t и выражения над ним) */
+    {
+        const char *cpp_up =
+            "#include <iostream>\n"
+            "using namespace std;\n"
+            "class Clock {\n"
+            "public:\n"
+            "    uint64_t seconds() { return app_uptime_s(); }\n"
+            "};\n"
+            "int main() {\n"
+            "    Clock c;\n"
+            "    uint64_t up = c.seconds();\n"
+            "    cout << \"Uptime: \" << up << \" s, min: \" << (up / 60) << endl;\n"
+            "    std::cout << app_uptime_s() << endl;\n"
+            "    return 0;\n"
+            "}\n";
+        assert(ramfs_touch("/uptime_cout.cpp") == 0);
+        assert(ramfs_write("/uptime_cout.cpp", cpp_up, strlen(cpp_up)) == 0);
+        g_fake_ms = 125000u;                       /* 125 с */
+        cap_reset();
+        assert(poscxx_compile_and_run("/uptime_cout.cpp", 0, NULL) == 0);
+        assert(strcmp(g_cap, "Uptime: 125 s, min: 2\n125\n") == 0);
+        g_fake_ms = 1000u;
+    }
 
     /* 3. Проверка обработки ошибок компиляции и ВМ */
     const char *bad_src = "int main(void) { return unknown_var; }\n";
